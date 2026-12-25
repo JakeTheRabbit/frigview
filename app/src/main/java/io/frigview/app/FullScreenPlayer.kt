@@ -1,0 +1,368 @@
+package io.frigview.app
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+@Composable
+fun ZoomableBox(
+    modifier: Modifier = Modifier,
+    maxScale: Float = 5f,
+    onDoubleTap: (() -> Unit)? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (scale * zoom).coerceIn(1f, maxScale)
+                    scale = nextScale
+                    offset = if (nextScale <= 1.02f) {
+                        Offset.Zero
+                    } else {
+                        val maxX = (size.width * (nextScale - 1f)) / 2f
+                        val maxY = (size.height * (nextScale - 1f)) / 2f
+                        Offset(
+                            (offset.x + pan.x).coerceIn(-maxX, maxX),
+                            (offset.y + pan.y).coerceIn(-maxY, maxY),
+                        )
+                    }
+                }
+            }
+            .pointerInput(onDoubleTap) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            onDoubleTap?.invoke()
+                        }
+                    }
+                )
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y,
+                ),
+            content = content,
+        )
+    }
+}
+
+@Composable
+fun EventMarkedTimelineBar(
+    windowStartSec: Long,
+    windowDurationSec: Long,
+    segments: List<RecordingSegment>,
+    events: List<FrigateEvent>,
+    currentEpochSec: Long,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(14.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color(0xFF1B2130))
+    ) {
+        val dur = windowDurationSec.coerceAtLeast(1L).toFloat()
+        fun xOf(sec: Long): Float =
+            (((sec - windowStartSec).toFloat() / dur).coerceIn(0f, 1f)) * size.width
+
+        for (seg in segments) {
+            val x1 = xOf(seg.startTime)
+            val x2 = xOf(seg.endTime)
+            if (x2 > x1) {
+                drawRect(
+                    color = Color(0xFF3E4C63),
+                    topLeft = Offset(x1, 0f),
+                    size = Size((x2 - x1).coerceAtLeast(2f), size.height),
+                )
+            }
+        }
+        for (ev in events) {
+            val x1 = xOf(ev.startTime.toLong())
+            val x2 = xOf(ev.endTime?.toLong() ?: (ev.startTime.toLong() + 10L))
+            val color = when {
+                ev.label == "person" -> AlarmRed
+                ev.label in setOf("car", "truck", "motorcycle") -> WarnAmber
+                else -> AccentCyan
+            }
+            drawRect(
+                color = color,
+                topLeft = Offset(x1, 0f),
+                size = Size((x2 - x1).coerceAtLeast(4f), size.height),
+            )
+        }
+        val px = xOf(currentEpochSec)
+        drawRect(
+            color = Color.White,
+            topLeft = Offset((px - 1.5f).coerceAtLeast(0f), 0f),
+            size = Size(3f, size.height),
+        )
+    }
+}
+
+@Composable
+fun FullScreenLiveOverlay(
+    site: SiteConfig,
+    camera: CameraInfo,
+    reconnectEpoch: Int,
+    onOpenScrub: () -> Unit,
+    onToast: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var useMainStream by remember(camera.id) { mutableStateOf(true) }
+    var muted by remember(camera.id) { mutableStateOf(false) }
+    var showPtz by remember(camera.id) { mutableStateOf(camera.hasPtz) }
+    var showTts by remember(camera.id) { mutableStateOf(false) }
+    var presets by remember(camera.id) { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(site.id, camera.id) {
+        if (camera.hasPtz) presets = FrigateApi.fetchPtzPresets(site, camera.id)
+    }
+
+    val streamName = if (useMainStream) camera.mainStream else camera.subStream
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        ZoomableBox(modifier = Modifier.fillMaxSize()) {
+            LiveCameraPlayer(
+                site = site,
+                streamName = streamName,
+                modifier = Modifier.fillMaxSize(),
+                mute = muted,
+                fillCrop = false,
+                reconnectEpoch = reconnectEpoch,
+            )
+        }
+
+        // Passive title pill at top
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(10.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0x990A0C10))
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(LiveGreen))
+            Text(camera.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("${site.name} · ${if (useMainStream) "HD" else "SUB"}", color = TextMuted, fontSize = 11.sp)
+        }
+
+        // All interactive controls docked at bottom for 1-handed thumb use
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color(0xCC0A0C10))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (showPtz) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        PtzBtn(Icons.Default.KeyboardArrowUp) { scope.launch { FrigateApi.sendPtz(site, camera.id, "MOVE_UP") } }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PtzBtn(Icons.AutoMirrored.Filled.KeyboardArrowLeft) { scope.launch { FrigateApi.sendPtz(site, camera.id, "MOVE_LEFT") } }
+                            PtzBtn(Icons.Default.Stop) { scope.launch { FrigateApi.sendPtz(site, camera.id, "STOP") } }
+                            PtzBtn(Icons.AutoMirrored.Filled.KeyboardArrowRight) { scope.launch { FrigateApi.sendPtz(site, camera.id, "MOVE_RIGHT") } }
+                        }
+                        PtzBtn(Icons.Default.KeyboardArrowDown) { scope.launch { FrigateApi.sendPtz(site, camera.id, "MOVE_DOWN") } }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(onClick = { scope.launch { FrigateApi.sendPtz(site, camera.id, "ZOOM_IN") } }) {
+                            Icon(Icons.Default.ZoomIn, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Zoom +", fontSize = 12.sp)
+                        }
+                        FilledTonalButton(onClick = { scope.launch { FrigateApi.sendPtz(site, camera.id, "ZOOM_OUT") } }) {
+                            Icon(Icons.Default.ZoomOut, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Zoom -", fontSize = 12.sp)
+                        }
+                    }
+                }
+                if (presets.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(presets) { preset ->
+                            AssistChip(
+                                onClick = {
+                                    scope.launch {
+                                        val ok = FrigateApi.sendPtz(site, camera.id, "preset/$preset")
+                                        onToast(if (ok) "PTZ -> $preset" else "PTZ preset failed")
+                                    }
+                                },
+                                label = { Text(preset, fontSize = 11.sp, color = TextBright) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showTts && site.haToken.isNotBlank() && site.ttsScriptEntity.isNotBlank()) {
+                val phrases = listOf("Can I help you?", "Please leave delivery at the door.", "You are being recorded.")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(phrases) { phrase ->
+                        FilledTonalButton(
+                            onClick = {
+                                scope.launch {
+                                    val r = HomeAssistantApi.speakCameraTts(site.haUrl, site.haToken, site.ttsScriptEntity, phrase)
+                                    onToast(if (r.isSuccess) "Spoke via cameras" else "TTS failed")
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(phrase, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = onOpenScrub,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Scrub", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                if (camera.hasPtz) {
+                    FilledTonalButton(onClick = { showPtz = !showPtz }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                        Icon(Icons.Default.ControlCamera, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("PTZ", fontSize = 11.sp)
+                    }
+                }
+                if (site.haToken.isNotBlank() && site.ttsScriptEntity.isNotBlank()) {
+                    FilledTonalButton(onClick = { showTts = !showTts }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                        Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Speak", fontSize = 11.sp)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                FilledTonalButton(
+                    onClick = { useMainStream = !useMainStream },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (useMainStream) AccentCyan else CardDark,
+                        contentColor = if (useMainStream) BgDark else TextBright,
+                    ),
+                ) { Text(if (useMainStream) "HD" else "SUB", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledTonalButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Back", fontSize = 12.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { muted = !muted }, modifier = Modifier.size(40.dp)) {
+                        Icon(
+                            imageVector = if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Audio",
+                            tint = if (muted) TextMuted else LiveGreen,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                val r = MediaSaver.saveSnapshotToGallery(context, site, camera.id)
+                                onToast(if (r.isSuccess) "Saved snapshot to Pictures/FrigView" else "Snapshot failed")
+                            }
+                        },
+                        modifier = Modifier.size(40.dp),
+                    ) { Icon(Icons.Default.PhotoCamera, contentDescription = "Save Snapshot", tint = Color.White) }
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                val r = MediaSaver.shareSnapshot(context, site, camera.id)
+                                if (r.isFailure) onToast("Share failed")
+                            }
+                        },
+                        modifier = Modifier.size(40.dp),
+                    ) { Icon(Icons.Default.Share, contentDescription = "Share", tint = Color.White) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PtzBtn(icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    FilledIconButton(
+        onClick = onClick,
+        shape = CircleShape,
+        modifier = Modifier.size(38.dp),
+        colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xCC1E293B), contentColor = Color.White),
+    ) { Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp)) }
+}
