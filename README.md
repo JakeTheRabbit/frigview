@@ -1,6 +1,20 @@
 # FrigView — Fast Native Android Viewer for Frigate NVR + Home Assistant
 
-A blazing-fast, native Android app (Kotlin + Jetpack Compose + AndroidX Media3 hardware `MediaCodec`) designed as a zero-WebView alternative to the Frigate web UI — built for one-handed thumb use, instant camera loading over LAN or WireGuard, multi-instance Frigate switching, and optional Home Assistant security controls.
+A blazing-fast, native Android app (Kotlin + Jetpack Compose + AndroidX Media3 hardware `MediaCodec`) designed as a zero-WebView alternative to the Frigate web UI — built for **one-handed bottom-thumb use**, instant camera loading over LAN or WireGuard, **unlimited Frigate instances**, and optional **Home Assistant** security controls.
+
+<p align="center">
+  <img src="docs/media/demo.gif" alt="FrigView Animated Demo" width="320" />
+</p>
+
+## Screenshots
+
+| Live Wall (One-Handed Thumb UI) | Split Scrub + Live Simultaneously | Security + Home Assistant |
+| :---: | :---: | :---: |
+| ![Live Wall](docs/media/live-wall.png) | ![Split Scrub + Live](docs/media/split-scrub.png) | ![Security + HA](docs/media/security-ha.png) |
+
+| Full-Screen Live + 5x Zoom + PTZ | Persistent Alerts Inbox |
+| :---: | :---: |
+| ![Full-Screen PTZ](docs/media/fullscreen-ptz.png) | ![Alerts Inbox](docs/media/alerts-inbox.png) |
 
 ## Highlights
 
@@ -15,11 +29,11 @@ A blazing-fast, native Android app (Kotlin + Jetpack Compose + AndroidX Media3 h
 
 ## Quick Start
 
-1. Download the latest APK from [Releases](../../releases) and install on Android 9+ (`minSdk 28`).
-2. Open **FrigView** and tap **Setup Frigate** (or go to the **Settings** tab).
+1. Download the latest APK from [Releases](https://github.com/JakeTheRabbit/frigview/releases) and install on Android 9+ (`minSdk 28`).
+2. Open **FrigView** and tap **Configure Frigate** (or go to the **Settings** tab).
 3. Enter your **Frigate URL** (e.g. `http://192.168.1.50:5000` or `https://192.168.1.50:8971`), optional **RTSP Base URL** (e.g. `rtsp://192.168.1.50:8554` for lowest latency), and optional Frigate login credentials.
-4. *(Optional)* Add your **Home Assistant URL**, **Long-Lived Access Token**, and entity IDs for alarms, floodlights, locks, or TTS.
-5. *(Optional)* Tap **+ Add Frigate Instance** in **Settings** to add a second or third Frigate server.
+4. *(Optional)* Expand **Connect Home Assistant** to add your HA URL, Long-Lived Access Token, and entity IDs for alarms, floodlights, locks, or TTS.
+5. *(Optional)* Tap **+ Add** in **Settings → Frigate Instances** to add additional Frigate servers.
 
 ## Building from Source
 
