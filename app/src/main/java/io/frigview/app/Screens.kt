@@ -801,6 +801,9 @@ fun SplitScrubOverlay(
     var positionMs by remember { mutableStateOf(initialSeekMs) }
     var durationMs by remember { mutableStateOf(windowDurationSec * 1000L) }
     var dragging by remember { mutableStateOf(false) }
+    var exportStartSec by remember(site.id, target.camera) { mutableStateOf<Long?>(null) }
+    var exportEndSec by remember(site.id, target.camera) { mutableStateOf<Long?>(null) }
+    var exportIncludeAudio by remember { mutableStateOf(true) }
 
     LaunchedEffect(vodPlayer) {
         while (true) {
@@ -886,7 +889,15 @@ fun SplitScrubOverlay(
             modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            EventMarkedTimelineBar(windowStart, windowDurationSec, segments, windowEvents, currentEpochSec)
+            EventMarkedTimelineBar(
+                windowStartSec = windowStart,
+                windowDurationSec = windowDurationSec,
+                segments = segments,
+                events = windowEvents,
+                currentEpochSec = currentEpochSec,
+                selectionStartSec = exportStartSec,
+                selectionEndSec = exportEndSec,
+            )
             Slider(
                 value = (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
                 onValueChange = { frac -> dragging = true; positionMs = (frac * durationMs).toLong() },
@@ -946,6 +957,73 @@ fun SplitScrubOverlay(
                 }
             }
 
+            // Clip Export Range Selector: Set Start, Set End, Clear, With/Without Audio toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        exportStartSec = currentEpochSec
+                        if (exportEndSec != null && exportEndSec!! <= currentEpochSec) {
+                            exportEndSec = currentEpochSec + 30
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (exportStartSec != null) Color(0xFF14532D) else CardDark,
+                        contentColor = if (exportStartSec != null) LiveGreen else TextBright,
+                    ),
+                ) {
+                    Text(
+                        text = exportStartSec?.let { "In ${formatClock(it)}" } ?: "Set Start",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                FilledTonalButton(
+                    onClick = {
+                        exportEndSec = currentEpochSec
+                        if (exportStartSec != null && exportStartSec!! >= currentEpochSec) {
+                            exportStartSec = currentEpochSec - 30
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (exportEndSec != null) Color(0xFF164E63) else CardDark,
+                        contentColor = if (exportEndSec != null) AccentCyan else TextBright,
+                    ),
+                ) {
+                    Text(
+                        text = exportEndSec?.let { "Out ${formatClock(it)}" } ?: "Set End",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                if (exportStartSec != null || exportEndSec != null) {
+                    TextButton(
+                        onClick = { exportStartSec = null; exportEndSec = null },
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                    ) { Text("Clear", color = TextMuted, fontSize = 10.sp) }
+                }
+                Spacer(Modifier.weight(1f))
+                FilledTonalButton(
+                    onClick = { exportIncludeAudio = !exportIncludeAudio },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (exportIncludeAudio) CardDark else Color(0xFF451A1E),
+                        contentColor = if (exportIncludeAudio) LiveGreen else WarnAmber,
+                    ),
+                ) {
+                    Text(
+                        text = if (exportIncludeAudio) "Audio: ON" else "No Audio",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalButton(onClick = onClose, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(16.dp))
@@ -978,19 +1056,25 @@ fun SplitScrubOverlay(
                 }
                 IconButton(
                     onClick = {
+                        val s = exportStartSec ?: (currentEpochSec - 15)
+                        val e = exportEndSec ?: (currentEpochSec + 45)
+                        val dur = (maxOf(s, e) - minOf(s, e)).coerceAtLeast(2)
                         scope.launch {
-                            onToast("Downloading 60s clip…")
-                            val r = MediaSaver.saveClipToGallery(context, site, target.camera, currentEpochSec - 15, currentEpochSec + 45)
-                            onToast(if (r.isSuccess) "Saved MP4 to Movies/FrigView" else "Clip download failed")
+                            onToast("Exporting ${dur}s clip (${if (exportIncludeAudio) "with audio" else "muted"})…")
+                            val r = MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)
+                            onToast(if (r.isSuccess) "Saved MP4 to Movies/FrigView" else "Clip export failed")
                         }
                     },
                     modifier = Modifier.size(34.dp),
-                ) { Icon(Icons.Default.Download, contentDescription = "Save Clip", tint = TextBright, modifier = Modifier.size(20.dp)) }
+                ) { Icon(Icons.Default.Download, contentDescription = "Export Clip", tint = TextBright, modifier = Modifier.size(20.dp)) }
                 IconButton(
                     onClick = {
+                        val s = exportStartSec ?: (currentEpochSec - 15)
+                        val e = exportEndSec ?: (currentEpochSec + 45)
+                        val dur = (maxOf(s, e) - minOf(s, e)).coerceAtLeast(2)
                         scope.launch {
-                            onToast("Preparing clip to share…")
-                            val r = MediaSaver.shareClip(context, site, target.camera, currentEpochSec - 15, currentEpochSec + 45)
+                            onToast("Preparing ${dur}s clip (${if (exportIncludeAudio) "with audio" else "muted"})…")
+                            val r = MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio)
                             if (r.isFailure) onToast("Share clip failed")
                         }
                     },

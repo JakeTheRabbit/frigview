@@ -1,5 +1,9 @@
 package io.frigview.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -31,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 
 @Composable
@@ -97,11 +102,13 @@ fun EventMarkedTimelineBar(
     events: List<FrigateEvent>,
     currentEpochSec: Long,
     modifier: Modifier = Modifier,
+    selectionStartSec: Long? = null,
+    selectionEndSec: Long? = null,
 ) {
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(14.dp)
+            .height(16.dp)
             .clip(RoundedCornerShape(4.dp))
             .background(Color(0xFF1B2130))
     ) {
@@ -134,6 +141,25 @@ fun EventMarkedTimelineBar(
                 size = Size((x2 - x1).coerceAtLeast(4f), size.height),
             )
         }
+        // Highlight selected export range [Start .. End]
+        if (selectionStartSec != null && selectionEndSec != null) {
+            val sx1 = xOf(minOf(selectionStartSec, selectionEndSec))
+            val sx2 = xOf(maxOf(selectionStartSec, selectionEndSec))
+            drawRect(
+                color = AccentCyan.copy(alpha = 0.45f),
+                topLeft = Offset(sx1, 0f),
+                size = Size((sx2 - sx1).coerceAtLeast(4f), size.height),
+            )
+            drawRect(color = AccentCyan, topLeft = Offset(sx1, 0f), size = Size(3f, size.height))
+            drawRect(color = AccentCyan, topLeft = Offset((sx2 - 3f).coerceAtLeast(0f), 0f), size = Size(3f, size.height))
+        } else {
+            selectionStartSec?.let { s ->
+                drawRect(color = LiveGreen, topLeft = Offset(xOf(s), 0f), size = Size(3f, size.height))
+            }
+            selectionEndSec?.let { e ->
+                drawRect(color = AccentCyan, topLeft = Offset(xOf(e), 0f), size = Size(3f, size.height))
+            }
+        }
         val px = xOf(currentEpochSec)
         drawRect(
             color = Color.White,
@@ -160,6 +186,24 @@ fun FullScreenLiveOverlay(
     var showPtz by remember(camera.id) { mutableStateOf(camera.hasPtz) }
     var showTts by remember(camera.id) { mutableStateOf(false) }
     var presets by remember(camera.id) { mutableStateOf<List<String>>(emptyList()) }
+    var talking by remember(camera.id) { mutableStateOf(false) }
+    val talkSession = remember(site.id, camera.id) { TwoWayTalkSession() }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            muted = false
+            talking = true
+            talkSession.start(scope, site, camera, onStatus = onToast, onEnded = { talking = false })
+        } else {
+            onToast("Microphone permission required for two-way audio")
+        }
+    }
+
+    DisposableEffect(talkSession) {
+        onDispose { talkSession.stop() }
+    }
 
     LaunchedEffect(site.id, camera.id) {
         if (camera.hasPtz) presets = FrigateApi.fetchPtzPresets(site, camera.id)
@@ -289,6 +333,40 @@ fun FullScreenLiveOverlay(
                     Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Scrub", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                // Two-Way Audio Talk toggle (ONVIF/go2rtc RTSP backchannel)
+                Button(
+                    onClick = {
+                        if (talking) {
+                            talkSession.stop()
+                            talking = false
+                            onToast("Two-way talk stopped")
+                        } else {
+                            val hasPerm = ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasPerm) {
+                                muted = false
+                                talking = true
+                                talkSession.start(scope, site, camera, onStatus = onToast, onEnded = { talking = false })
+                            } else {
+                                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (talking) AlarmRed else CardDark,
+                        contentColor = Color.White,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = if (talking) Icons.Default.Mic else Icons.Default.MicNone,
+                        contentDescription = "Two-way talk",
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (talking) "Talking…" else "Talk", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
                 if (camera.hasPtz) {
                     FilledTonalButton(onClick = { showPtz = !showPtz }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
