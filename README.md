@@ -6,22 +6,23 @@ A blazing-fast, native Android app (Kotlin + Jetpack Compose + AndroidX Media3 h
   <img src="docs/media/demo.gif" alt="FrigView Animated Demo" width="320" />
 </p>
 
-## Screenshots
+## Screenshots (v2.0.0 — shadcn Dark Zinc + Vertical Scrubber)
 
-| Live Wall (One-Handed Thumb UI) | Split Scrub + Live Simultaneously | Security + Home Assistant |
+| Live Wall (Bottom-Thumb Dock) | Vertical Scrub Timeline + Live Split | LPR License Plate Recognition |
 | :---: | :---: | :---: |
-| ![Live Wall](docs/media/live-wall.png) | ![Split Scrub + Live](docs/media/split-scrub.png) | ![Security + HA](docs/media/security-ha.png) |
+| ![Live Wall](docs/media/live-wall.png) | ![Vertical Scrub + Live Split](docs/media/split-scrub.png) | ![LPR Plates](docs/media/lpr-plates.png) |
 
-| Full-Screen Live + 5x Zoom + PTZ | Persistent Alerts Inbox |
-| :---: | :---: |
-| ![Full-Screen PTZ](docs/media/fullscreen-ptz.png) | ![Alerts Inbox](docs/media/alerts-inbox.png) |
+| Intercom Quick-Actions + HA Access | Bottom-Docked Detections & Alerts | Full-Screen Live + 5x Zoom + PTZ |
+| :---: | :---: | :---: |
+| ![Intercom + HA](docs/media/security-ha.png) | ![Alerts Inbox](docs/media/alerts-inbox.png) | ![Full-Screen PTZ](docs/media/fullscreen-ptz.png) |
 
 ## Highlights
 
-- **Zero WebView — Hardware `MediaCodec` Decoding**: Streams live cameras directly via RTSP TCP (`rtsp://host:8554/<stream>`) or Frigate's native go2rtc MSE fMP4 WebSocket (`/live/mse/api/ws`), with automatic self-signed TLS and Frigate login cookie/Bearer auth support.
-- **Unlimited Frigate Instances**: Starts with one clean instance; add, rename, or remove as many Frigate servers as you like (e.g. *Home*, *Work*, *Cabin*) and flick between them with a single horizontal swipe or bottom pill tap.
-- **One-Handed Bottom-Thumb UI**: Every control — server switcher, Day/Night mode, camera group filters, recent clips, scrub timeline, Home Assistant security buttons, and Back buttons — lives in the bottom thumb zone.
-- **Zoomable Frame-by-Frame Scrubbing, Multi-Cam Sync & Event Export**: Pinch-to-zoom or step the scrub timeline from `1h` all the way down to `5s` frame level, step frame-by-frame (`‹ 1f` / `1f ›`), play in slow-mo (`0.25x` / `0.5x` / `1x` / `2x` / `4x`), tap **Start Here** / **Finish Here** and drag the green **IN** / amber **OUT** handles frame-by-frame with live video preview, or tap any event to one-tap export/share **with audio** or **losslessly muted (No Audio)** via native `MediaMuxer`. Toggle **Sync** to scrub up to 4 cameras simultaneously on the same clock.
+- **shadcn/ui Dark Zinc Design + 100% Bottom-Thumb Ergonomics**: Crisp `zinc-950` (`#09090B`) obsidian background, `1dp` `zinc-800` borders, high-contrast white primary actions, and **zero top buttons** — Frigate instance switcher (`Home | Work`), Day/Night, Grid `1x/2x/3x`, Detections search & filters, and Scrub controls all sit within effortless one-handed thumb reach.
+- **Zero WebView — Hardware `MediaCodec` Decoding**: Streams live cameras directly via RTSP TCP (`rtsp://host:8554/<stream>`) or Frigate's native go2rtc MSE fMP4 WebSocket (`/live/mse/api/ws`), with high-concurrency OkHttp dispatching (`maxRequestsPerHost = 48`), automatic Bearer/cookie auth, and muted-tile audio track disabling for instant `<0.4s` loading over LAN or WireGuard.
+- **UniFi Protect-Style Vertical Scrub Timeline + Simultaneous Live Split**: Swipe effortlessly up/down with one thumb through hours of recorded footage while watching the live camera side-by-side. Features a left vertical tick ruler, continuous recording spine, color-coded event dots & duration bars, connector lines → detection icons → live event thumbnail cards, pinch-to-zoom (`1h` down to `5s` frame level), 1-tap Date/Time jump picker, `Start Here`/`Finish Here` clip export (with audio or losslessly muted), and `4x` multi-cam synchronized playback.
+- **Verkada-Style Camera Mode Tabs (`Timeline | Motion | People | Vehicles | LPR`)**: Flip between the vertical timeline, 2-column visual clip thumbnail grids (with timestamp & duration pills), and a dedicated **LPR License Plate Recognition** feed with monospace plate search and 1-tap `Mark Plate Known`.
+- **Verkada Intercom Quick-Action Cards + Home Assistant Access**: Tap circular floating **Intercom Talk** and **Door Lock/Unlock** buttons directly on Outdoor/HA camera cards, monitor live `Online · Closed · Locked` status, trigger Camera TTS phrases, and toggle sirens, floodlights, and smart locks per Frigate site.
 - **Full-Screen Live + PiP + Landscape Thumb-Edge Layout + Two-Way Audio + PTZ**: Double-tap any camera for full-screen live video with 5x pinch-to-zoom, **Picture-in-Picture (PiP)** floating mode, right-edge thumb controls in landscape, `HD Main / SUB` toggle, live audio listen, **Two-Way Audio Talk** (RTSP ONVIF/go2rtc G.711 backchannel), per-camera Frigate privacy toggles (`Detect`/`Record`/`Snapshots`), snapshot save & share, and automatic PTZ joystick + presets.
 - **Known Vehicles & People + Event Search + Smart Snooze & Wi-Fi Auto-Mode**: Tap **Mark Known** on any unknown vehicle or person to label it (and sync sub-label to Frigate) and choose whether to be notified next time or silenced. Search & filter Frigate events by camera/label/text/date, star/retain or delete clips, snooze alerts in one tap (`15m`/`1h`/`4h`), and auto-mute on trusted Wi-Fi SSIDs (zero GPS drain).
 - **Multi-Site Favorites, Custom Order, System Health, Biometric Lock & QR Backup**: Pin favorite cameras across all Frigate servers onto a unified **★ Favorites** wall, reorder cameras, monitor Frigate detector inference speed (`ms`) & storage, lock the app with fingerprint/face/PIN, and share/back up configs via **QR code or JSON**.
