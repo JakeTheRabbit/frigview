@@ -1,11 +1,13 @@
 package io.frigview.app
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.util.Rational
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -20,9 +22,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.flow.MutableStateFlow
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val vm: MainViewModel by viewModels()
+    private val isInPipModeState = MutableStateFlow(false)
+    private val isUnlockedState = MutableStateFlow(true)
 
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -34,6 +40,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (SettingsRepository.settings.value.biometricLockEnabled) {
+            isUnlockedState.value = false
+        }
         handleNotificationIntent(intent)
         ensureNotificationPermissionAndService()
 
@@ -47,10 +56,51 @@ class MainActivity : ComponentActivity() {
                 onBackground = TextBright,
                 onSurface = TextBright,
             )
+            val unlocked by isUnlockedState.collectAsState()
+            val isInPip by isInPipModeState.collectAsState()
+
+            LaunchedEffect(unlocked) {
+                if (!unlocked && SettingsRepository.settings.value.biometricLockEnabled) {
+                    triggerBiometric()
+                }
+            }
+
             MaterialTheme(colorScheme = darkScheme) {
-                FrigViewRoot(vm)
+                if (!unlocked && SettingsRepository.settings.value.biometricLockEnabled) {
+                    BiometricLockOverlay(onRequestUnlock = { triggerBiometric() })
+                } else {
+                    FrigViewRoot(
+                        vm = vm,
+                        isInPipMode = isInPip,
+                        onEnterPip = { enterCameraPip() },
+                    )
+                }
             }
         }
+    }
+
+    private fun triggerBiometric() {
+        launchBiometricPrompt(
+            activity = this,
+            onSuccess = { isUnlockedState.value = true },
+            onError = { vm.showToast(it) },
+        )
+    }
+
+    private fun enterCameraPip() {
+        runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        }.onFailure {
+            vm.showToast("PiP not supported on this device")
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -81,13 +131,18 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun FrigViewRoot(vm: MainViewModel) {
+private fun FrigViewRoot(
+    vm: MainViewModel,
+    isInPipMode: Boolean,
+    onEnterPip: () -> Unit,
+) {
     val settings by vm.settings.collectAsState()
     val cameras by vm.cameras.collectAsState()
     val events by vm.events.collectAsState()
     val online by vm.siteOnline.collectAsState()
     val haState by vm.haState.collectAsState()
     val activeMotion by vm.activeMotion.collectAsState()
+    val siteStats by vm.siteStats.collectAsState()
     val reconnectEpoch by vm.reconnectEpoch.collectAsState()
     val scrubTarget by vm.scrubTarget.collectAsState()
     val fullScreenTarget by vm.fullScreenTarget.collectAsState()
@@ -109,6 +164,9 @@ private fun FrigViewRoot(vm: MainViewModel) {
                     site = fSite,
                     camera = fCam,
                     reconnectEpoch = reconnectEpoch,
+                    isInPipMode = isInPipMode,
+                    onEnterPip = onEnterPip,
+                    onTogglePrivacy = { feature, on -> vm.setCameraPrivacyToggle(f.siteId, f.camera, feature, on) },
                     onOpenScrub = { vm.openScrub(f.siteId, f.camera) },
                     onToast = { vm.showToast(it) },
                     onClose = { vm.closeFullScreen() },
@@ -202,6 +260,7 @@ private fun FrigViewRoot(vm: MainViewModel) {
                                 reconnectEpoch = reconnectEpoch,
                                 onSwitchSite = { vm.switchSite(it) },
                                 onOpenSettings = { tab = 3 },
+                                onToggleFavorite = { sId, cam -> vm.toggleFavoriteCamera(sId, cam) },
                                 onOpenScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
                                 onOpenFullScreen = { sId, cam -> vm.openFullScreen(sId, cam) },
                             )
@@ -222,24 +281,41 @@ private fun FrigViewRoot(vm: MainViewModel) {
                             )
                             2 -> AlertsInboxScreen(
                                 settings = settings,
+                                cameras = cameras,
                                 onScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
-                                onAllowCar = { vm.allowCarFromAlert(it) },
+                                onMarkKnownAlert = { alert, lbl, plate, notify ->
+                                    vm.markKnownFromAlert(alert, lbl, plate, notify)
+                                },
+                                onMarkKnownEvent = { ev, lbl, plate, notify ->
+                                    vm.markKnownFromEvent(ev, lbl, plate, notify)
+                                },
+                                onToggleRetain = { ev, cb -> vm.toggleEventRetain(ev, cb) },
+                                onDeleteEvent = { ev, cb -> vm.deleteEvent(ev, cb) },
+                                onSnooze = { mins -> vm.snoozeAlerts(mins) },
                                 onDismiss = { vm.dismissAlert(it) },
                                 onDismissAll = { vm.dismissAllAlerts() },
+                                onToast = { vm.showToast(it) },
                             )
                             3 -> SettingsScreen(
                                 settings = settings,
                                 cameras = cameras,
+                                siteStats = siteStats,
+                                onRefreshStats = { vm.refreshStats(it) },
                                 onAddSite = { vm.addSite(it) },
                                 onRemoveSite = { vm.removeSite(it) },
                                 onSaveSite = { vm.updateSiteConfig(it) },
                                 onToggleAutoTop = { vm.toggleAutoBringToTop() },
+                                onToggleBiometric = { vm.toggleBiometricLock(it) },
+                                onMoveCameraOrder = { sId, cam, delta -> vm.moveCameraOrder(sId, cam, delta) },
+                                onTogglePrivacy = { sId, cam, feat, on -> vm.setCameraPrivacyToggle(sId, cam, feat, on) },
+                                onImportConfig = { vm.importConfigJson(it) },
                                 onUpdateNotif = { vm.updateNotifPrefs(it) },
                                 onAddPlate = { p, l -> vm.addAllowedPlate(p, l) },
                                 onRemovePlate = { vm.removeAllowedPlate(it) },
                                 onCaptureParked = { sId, cam, lbl -> vm.captureParkedCar(sId, cam, lbl) },
                                 onImportPhoto = { uri, lbl -> vm.importCarPhoto(uri, lbl) },
                                 onRemoveCar = { vm.removeAllowedCar(it) },
+                                onToast = { vm.showToast(it) },
                             )
                         }
                     }
@@ -247,7 +323,7 @@ private fun FrigViewRoot(vm: MainViewModel) {
             }
         }
 
-        if (toast != null) {
+        if (toast != null && !isInPipMode) {
             Surface(
                 color = Color(0xE61E293B),
                 shape = MaterialTheme.shapes.medium,

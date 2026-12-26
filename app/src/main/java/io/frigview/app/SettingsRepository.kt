@@ -65,6 +65,38 @@ object SettingsRepository {
     fun siteConfig(siteId: String): SiteConfig =
         _settings.value.siteById(siteId) ?: _settings.value.activeSite()
 
+    /**
+     * Exports a portable JSON config (excluding ephemeral pending alerts and local file signatures)
+     * suitable for QR code sharing or JSON backup.
+     */
+    fun exportConfigJson(compact: Boolean = false): String {
+        val cur = _settings.value
+        val portable = cur.copy(
+            pendingAlerts = emptyList(),
+            allowedCars = cur.allowedCars.map { it.copy(imagePath = "", signature = null) },
+        )
+        val serializer = if (compact) Json { ignoreUnknownKeys = true; encodeDefaults = false } else json
+        return serializer.encodeToString(portable)
+    }
+
+    fun importConfigJson(raw: String): Result<Int> = runCatching {
+        val parsed = json.decodeFromString<AppSettings>(raw.trim())
+        if (parsed.sites.isEmpty()) error("No Frigate instances in config")
+        update { cur ->
+            cur.copy(
+                sites = parsed.sites,
+                activeSiteId = parsed.sites.first().id,
+                gridColumns = parsed.gridColumns,
+                autoBringActiveToTop = parsed.autoBringActiveToTop,
+                notifPrefs = parsed.notifPrefs,
+                allowedPlates = (cur.allowedPlates + parsed.allowedPlates).distinctBy { normalizePlate(it.plate) },
+                favoriteCameras = parsed.favoriteCameras,
+                customCameraOrder = parsed.customCameraOrder,
+            )
+        }
+        parsed.sites.size
+    }
+
     fun importCarPhoto(uri: Uri, label: String, siteId: String): AllowedCar? {
         val bytes = runCatching {
             appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -82,47 +114,80 @@ object SettingsRepository {
             isParked = false,
             imagePath = dest.absolutePath,
             signature = sig,
+            entityType = "vehicle",
+            notifyOnMatch = false,
         )
         update { it.copy(allowedCars = it.allowedCars + entry) }
         return entry
     }
 
-    fun matchAllowedVehicle(
+    /**
+     * Matches an incoming vehicle or person event against known/labeled entities
+     * (plates, sub-labels, parked boxes, and visual signatures), returning both
+     * the friendly label and whether the user wants to be notified on match.
+     */
+    fun matchKnownEntity(
         siteId: String,
         camera: String,
+        isPerson: Boolean,
         plate: String?,
         subLabel: String?,
         description: String?,
         boxNorm: List<Float>?,
         thumbSig: List<Float>?,
-    ): String? {
+    ): KnownEntityMatch? {
         val s = _settings.value
         val nPlate = plate?.let(::normalizePlate)
         val nSub = subLabel?.let(::normalizePlate)
         val nDesc = description?.let(::normalizePlate)
 
-        for (ap in s.allowedPlates) {
-            val t = normalizePlate(ap.plate)
-            if (t.isEmpty()) continue
-            val tLbl = normalizePlate(ap.label)
-            val hit = (nPlate != null && (nPlate == t || nPlate.contains(t))) ||
-                (nSub != null && (nSub == t || (tLbl.isNotEmpty() && nSub == tLbl))) ||
-                (nDesc != null && t.length >= 4 && nDesc.contains(t))
-            if (hit) return ap.label.ifBlank { ap.plate }
+        if (!isPerson) {
+            for (ap in s.allowedPlates) {
+                val t = normalizePlate(ap.plate)
+                if (t.isEmpty()) continue
+                val tLbl = normalizePlate(ap.label)
+                val hit = (nPlate != null && (nPlate == t || nPlate.contains(t))) ||
+                    (nSub != null && (nSub == t || (tLbl.isNotEmpty() && nSub == tLbl))) ||
+                    (nDesc != null && t.length >= 4 && nDesc.contains(t))
+                if (hit) return KnownEntityMatch(ap.label.ifBlank { ap.plate }, ap.notifyOnMatch)
+            }
         }
 
-        if (boxNorm != null && boxNorm.size == 4) {
-            for (car in s.allowedCars) {
+        val wantedType = if (isPerson) "person" else "vehicle"
+        val candidates = s.allowedCars.filter { it.entityType == wantedType }
+
+        // 1. Sub-label / plate match
+        for (entity in candidates) {
+            val ePlate = entity.plate?.let(::normalizePlate)
+            val eSub = entity.subLabel?.let(::normalizePlate)
+            val eLbl = normalizePlate(entity.label)
+            if (!isPerson && !ePlate.isNullOrEmpty() && nPlate != null && (nPlate == ePlate || nPlate.contains(ePlate))) {
+                return KnownEntityMatch(entity.label, entity.notifyOnMatch)
+            }
+            if (nSub != null && ((!eSub.isNullOrEmpty() && nSub == eSub) || (eLbl.isNotEmpty() && nSub == eLbl))) {
+                return KnownEntityMatch(entity.label, entity.notifyOnMatch)
+            }
+        }
+
+        // 2. Parked bounding-box IoU match (vehicles)
+        if (!isPerson && boxNorm != null && boxNorm.size == 4) {
+            for (car in candidates) {
                 if (car.isParked && car.siteId == siteId && car.camera == camera && car.boxNorm != null) {
-                    if (boxIou(boxNorm, car.boxNorm) >= 0.40f) return "Parked: ${car.label}"
+                    if (boxIou(boxNorm, car.boxNorm) >= 0.40f) {
+                        return KnownEntityMatch("Parked: ${car.label}", car.notifyOnMatch)
+                    }
                 }
             }
         }
 
+        // 3. Visual signature match
         if (thumbSig != null) {
-            for (car in s.allowedCars) {
-                val saved = car.signature ?: continue
-                if (signatureSimilarity(thumbSig, saved) >= 0.90f) return car.label
+            val threshold = if (isPerson) 0.92f else 0.90f
+            for (entity in candidates) {
+                val saved = entity.signature ?: continue
+                if (signatureSimilarity(thumbSig, saved) >= threshold) {
+                    return KnownEntityMatch(entity.label, entity.notifyOnMatch)
+                }
             }
         }
         return null

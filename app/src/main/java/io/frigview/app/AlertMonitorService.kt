@@ -51,6 +51,14 @@ class AlertMonitorService : Service() {
 
     private fun shouldMonitorNow(s: AppSettings): Boolean {
         val prefs = s.notifPrefs
+        val nowSec = System.currentTimeMillis() / 1000L
+        if (prefs.snoozeUntilEpochSec > nowSec) return false
+        if (prefs.autoMuteOnTrustedWifi && prefs.trustedWifiSsids.isNotEmpty()) {
+            val ssid = WifiSsidHelper.currentSsid(this)
+            if (ssid != null && prefs.trustedWifiSsids.any { it.equals(ssid, ignoreCase = true) }) {
+                return false
+            }
+        }
         if (!prefs.nightModeOnly) return true
         if (s.securityMode == SecurityMode.NIGHT) return true
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
@@ -65,11 +73,14 @@ class AlertMonitorService : Service() {
         val cams = if (prefs.outdoorOnly && site.outdoorCameras.isNotEmpty()) site.outdoorCameras else emptyList()
         val events = runCatching { FrigateApi.fetchRecentEvents(site, cams, limit = 15) }.getOrDefault(emptyList())
 
+        val nowSec = System.currentTimeMillis() / 1000L
         for (ev in events) {
             if (ev.startTime < bootEpochSec - 8.0) continue
             val key = "${site.id}:${ev.id}"
             if (!seenIds.add(key)) continue
-            if (prefs.mutedCameras.contains("${site.id}:${ev.camera}")) continue
+            val camKey = "${site.id}:${ev.camera}"
+            if (prefs.mutedCameras.contains(camKey)) continue
+            if ((prefs.snoozedCameras[camKey] ?: 0L) > nowSec) continue
 
             val isPerson = ev.label == "person"
             val isVehicle = ev.label in setOf("car", "truck", "motorcycle")
@@ -82,17 +93,19 @@ class AlertMonitorService : Service() {
             val bmp: Bitmap? = thumbBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
             val sig = bmp?.let { computeBitmapSignature(it) }
 
-            if (isVehicle) {
-                val allowed = SettingsRepository.matchAllowedVehicle(
+            var knownMatch: KnownEntityMatch? = null
+            if (isVehicle || isPerson) {
+                knownMatch = SettingsRepository.matchKnownEntity(
                     siteId = site.id,
                     camera = ev.camera,
+                    isPerson = isPerson,
                     plate = ev.plate,
                     subLabel = ev.subLabel,
                     description = ev.description,
                     boxNorm = ev.boxNorm,
                     thumbSig = sig,
                 )
-                if (allowed != null) {
+                if (knownMatch != null && !knownMatch.notifyOnMatch) {
                     bmp?.recycle()
                     continue
                 }
@@ -106,6 +119,8 @@ class AlertMonitorService : Service() {
             }
 
             val kindLabel = when {
+                knownMatch != null && isPerson -> "KNOWN PERSON (${knownMatch.label})"
+                knownMatch != null && isVehicle -> "KNOWN ${ev.label.uppercase()} (${knownMatch.label})"
                 isPerson && ev.subLabel != null -> "PERSON (${ev.subLabel})"
                 isPerson -> "PERSON ON FOOT"
                 isVehicle && ev.plate != null -> "UNKNOWN ${ev.label.uppercase()} (${ev.plate})"
@@ -126,6 +141,7 @@ class AlertMonitorService : Service() {
                 eventId = ev.id,
                 boxNorm = ev.boxNorm,
                 thumbPath = thumbPath,
+                endTimeSec = ev.endTime?.toLong(),
             )
 
             SettingsRepository.update { cur ->

@@ -65,12 +65,24 @@ data class FrigateEvent(
     val description: String? = null,
     val hasClip: Boolean = true,
     val hasSnapshot: Boolean = true,
+    val retainIndefinitely: Boolean = false,
+    val zones: List<String> = emptyList(),
+)
+
+data class FrigateStats(
+    val detectorInferenceMs: Map<String, Double> = emptyMap(),
+    val storageUsedGb: Double? = null,
+    val storageFreeGb: Double? = null,
+    val storageTotalGb: Double? = null,
+    val cameraFps: Map<String, Double> = emptyMap(),
+    val offlineCameras: List<String> = emptyList(),
 )
 
 @Serializable
 data class AllowedPlate(
     val plate: String,
     val label: String = "",
+    val notifyOnMatch: Boolean = false,
 )
 
 @Serializable
@@ -83,6 +95,15 @@ data class AllowedCar(
     val imagePath: String = "",
     val boxNorm: List<Float>? = null,
     val signature: List<Float>? = null,
+    val entityType: String = "vehicle", // "vehicle" or "person"
+    val plate: String? = null,
+    val subLabel: String? = null,
+    val notifyOnMatch: Boolean = false,
+)
+
+data class KnownEntityMatch(
+    val label: String,
+    val notifyOnMatch: Boolean,
 )
 
 @Serializable
@@ -99,6 +120,7 @@ data class PendingAlert(
     val eventId: String? = null,
     val boxNorm: List<Float>? = null,
     val thumbPath: String? = null,
+    val endTimeSec: Long? = null,
 )
 
 @Serializable
@@ -115,6 +137,10 @@ data class NotificationPrefs(
     val vibrate: Boolean = true,
     val pollIntervalSecs: Int = 5,
     val mutedCameras: Set<String> = emptySet(),
+    val snoozeUntilEpochSec: Long = 0L,
+    val snoozedCameras: Map<String, Long> = emptyMap(),
+    val trustedWifiSsids: List<String> = emptyList(),
+    val autoMuteOnTrustedWifi: Boolean = false,
 )
 
 @Serializable
@@ -128,6 +154,9 @@ data class AppSettings(
     val allowedPlates: List<AllowedPlate> = emptyList(),
     val allowedCars: List<AllowedCar> = emptyList(),
     val pendingAlerts: List<PendingAlert> = emptyList(),
+    val biometricLockEnabled: Boolean = false,
+    val favoriteCameras: List<String> = emptyList(), // "siteId:cameraId"
+    val customCameraOrder: Map<String, List<String>> = emptyMap(), // siteId -> ordered cameraIds
 ) {
     fun activeSite(): SiteConfig =
         sites.firstOrNull { it.id == activeSiteId } ?: sites.firstOrNull() ?: defaultPrimarySite()

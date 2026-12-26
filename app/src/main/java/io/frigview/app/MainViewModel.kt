@@ -58,6 +58,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast.asStateFlow()
 
+    private val _siteStats = MutableStateFlow<Map<String, FrigateStats>>(emptyMap())
+    val siteStats: StateFlow<Map<String, FrigateStats>> = _siteStats.asStateFlow()
+
     private var activitySockets = mutableMapOf<String, WebSocket>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -231,6 +234,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _cameras.value = _cameras.value + (siteId to cams)
         }
         refreshEventsForSite(siteId)
+        refreshStats(siteId)
+    }
+
+    fun refreshStats(siteId: String) {
+        viewModelScope.launch {
+            val cfg = SettingsRepository.siteConfig(siteId)
+            if (cfg.baseUrl.isBlank()) return@launch
+            val stats = FrigateApi.fetchStats(cfg)
+            if (stats != null) _siteStats.value = _siteStats.value + (siteId to stats)
+        }
     }
 
     private suspend fun refreshEventsForSite(siteId: String) {
@@ -339,11 +352,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun allowCarFromAlert(alert: PendingAlert) {
+        markKnownFromAlert(
+            alert = alert,
+            label = alert.plate ?: "Allowed (${friendlyCameraName(alert.camera)})",
+            plate = alert.plate,
+            notifyNextTime = false,
+        )
+    }
+
+    fun markKnownFromAlert(
+        alert: PendingAlert,
+        label: String,
+        plate: String?,
+        notifyNextTime: Boolean,
+    ) {
         viewModelScope.launch {
-            if (!alert.plate.isNullOrBlank()) {
-                addAllowedPlate(alert.plate, "Allowed (${friendlyCameraName(alert.camera)})")
+            val cleanPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotBlank() }
+            if (!alert.isPerson && cleanPlate != null) {
+                SettingsRepository.update { s ->
+                    val filtered = s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate }
+                    s.copy(allowedPlates = filtered + AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime))
+                }
             }
-            val id = "car-${System.currentTimeMillis()}"
+            val id = "known-${System.currentTimeMillis()}"
             var savedPath = ""
             var sig: List<Float>? = null
             alert.thumbPath?.let { path ->
@@ -361,13 +392,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val entry = AllowedCar(
                 id = id,
-                label = alert.plate ?: "Allowed (${friendlyCameraName(alert.camera)})",
+                label = label,
                 siteId = alert.siteId,
                 camera = alert.camera,
-                isParked = alert.boxNorm != null,
+                isParked = !alert.isPerson && alert.boxNorm != null,
                 imagePath = savedPath,
                 boxNorm = alert.boxNorm,
                 signature = sig,
+                entityType = if (alert.isPerson) "person" else "vehicle",
+                plate = cleanPlate,
+                subLabel = label,
+                notifyOnMatch = notifyNextTime,
             )
             SettingsRepository.update { s ->
                 s.copy(
@@ -375,7 +410,146 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pendingAlerts = s.pendingAlerts.filterNot { it.id == alert.id },
                 )
             }
-            showToast("Added to Allowed Vehicles")
+            // Also teach Frigate the sub-label if we have an eventId
+            if (!alert.eventId.isNullOrBlank()) {
+                val site = SettingsRepository.siteConfig(alert.siteId)
+                FrigateApi.setEventSubLabel(site, alert.eventId, label)
+            }
+            val modeText = if (notifyNextTime) "will notify as \"$label\"" else "muted for future alerts"
+            showToast("Marked known: $label ($modeText)")
+        }
+    }
+
+    fun markKnownFromEvent(
+        ev: FrigateEvent,
+        label: String,
+        plate: String?,
+        notifyNextTime: Boolean,
+    ) {
+        viewModelScope.launch {
+            val site = SettingsRepository.siteConfig(ev.siteId)
+            val isPerson = ev.label == "person"
+            val cleanPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotBlank() }
+            if (!isPerson && cleanPlate != null) {
+                SettingsRepository.update { s ->
+                    val filtered = s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate }
+                    s.copy(allowedPlates = filtered + AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime))
+                }
+            }
+            val id = "known-${System.currentTimeMillis()}"
+            var savedPath = ""
+            var sig: List<Float>? = null
+            val bytes = FrigateApi.fetchBytes(site, FrigateApi.thumbnailUrl(site, ev.id))
+            if (bytes != null) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
+                    sig = computeBitmapSignature(bmp)
+                    bmp.recycle()
+                }
+                val dest = File(SettingsRepository.allowedCarsDir(), "$id.jpg")
+                dest.writeBytes(bytes)
+                savedPath = dest.absolutePath
+            }
+            val entry = AllowedCar(
+                id = id,
+                label = label,
+                siteId = ev.siteId,
+                camera = ev.camera,
+                isParked = !isPerson && ev.boxNorm != null,
+                imagePath = savedPath,
+                boxNorm = ev.boxNorm,
+                signature = sig,
+                entityType = if (isPerson) "person" else "vehicle",
+                plate = cleanPlate,
+                subLabel = label,
+                notifyOnMatch = notifyNextTime,
+            )
+            SettingsRepository.update { it.copy(allowedCars = it.allowedCars + entry) }
+            FrigateApi.setEventSubLabel(site, ev.id, label)
+            val modeText = if (notifyNextTime) "will notify" else "muted"
+            showToast("Saved known: $label ($modeText)")
+        }
+    }
+
+    fun toggleFavoriteCamera(siteId: String, cameraId: String) {
+        val key = "$siteId:$cameraId"
+        SettingsRepository.update { s ->
+            val next = if (key in s.favoriteCameras) s.favoriteCameras - key else s.favoriteCameras + key
+            s.copy(favoriteCameras = next)
+        }
+        val added = key in settings.value.favoriteCameras
+        showToast(if (added) "Pinned ${friendlyCameraName(cameraId)} to Favorites" else "Removed from Favorites")
+    }
+
+    fun moveCameraOrder(siteId: String, cameraId: String, delta: Int) {
+        val cams = _cameras.value[siteId].orEmpty().map { it.id }
+        if (cams.isEmpty()) return
+        val curOrder = settings.value.customCameraOrder[siteId]?.filter { it in cams }?.let { saved ->
+            saved + cams.filterNot { it in saved }
+        } ?: cams
+        val idx = curOrder.indexOf(cameraId)
+        val target = (idx + delta).coerceIn(0, curOrder.lastIndex)
+        if (idx < 0 || idx == target) return
+        val mutable = curOrder.toMutableList()
+        val item = mutable.removeAt(idx)
+        mutable.add(target, item)
+        SettingsRepository.update { s ->
+            s.copy(customCameraOrder = s.customCameraOrder + (siteId to mutable))
+        }
+    }
+
+    fun snoozeAlerts(minutes: Int) {
+        val until = if (minutes <= 0) 0L else System.currentTimeMillis() / 1000L + minutes * 60L
+        SettingsRepository.update { s ->
+            s.copy(notifPrefs = s.notifPrefs.copy(snoozeUntilEpochSec = until))
+        }
+        showToast(if (minutes <= 0) "Snooze cancelled" else "Alerts snoozed for ${minutes}m")
+    }
+
+    fun toggleBiometricLock(enabled: Boolean) {
+        SettingsRepository.update { it.copy(biometricLockEnabled = enabled) }
+        showToast(if (enabled) "Biometric app lock enabled" else "Biometric app lock disabled")
+    }
+
+    fun setCameraPrivacyToggle(siteId: String, cameraId: String, feature: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val site = SettingsRepository.siteConfig(siteId)
+            val ok = FrigateApi.setCameraToggle(site, cameraId, feature, enabled)
+            showToast(if (ok) "${friendlyCameraName(cameraId)} $feature ${if (enabled) "ON" else "OFF"}" else "Failed to toggle $feature")
+        }
+    }
+
+    fun toggleEventRetain(ev: FrigateEvent, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val site = SettingsRepository.siteConfig(ev.siteId)
+            val next = !ev.retainIndefinitely
+            val ok = FrigateApi.setEventRetain(site, ev.id, next)
+            if (ok) {
+                showToast(if (next) "Starred & retained event" else "Removed retention lock")
+                refreshEventsForSite(ev.siteId)
+            } else showToast("Failed to update retain")
+            onDone(ok)
+        }
+    }
+
+    fun deleteEvent(ev: FrigateEvent, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val site = SettingsRepository.siteConfig(ev.siteId)
+            val ok = FrigateApi.deleteEvent(site, ev.id)
+            if (ok) {
+                showToast("Deleted event")
+                refreshEventsForSite(ev.siteId)
+            } else showToast("Failed to delete event")
+            onDone(ok)
+        }
+    }
+
+    fun importConfigJson(raw: String) {
+        val res = SettingsRepository.importConfigJson(raw)
+        if (res.isSuccess) {
+            showToast("Imported ${res.getOrNull()} Frigate instance(s)")
+            refreshAllSites()
+        } else {
+            showToast("Import failed: ${res.exceptionOrNull()?.message ?: "invalid JSON"}")
         }
     }
 

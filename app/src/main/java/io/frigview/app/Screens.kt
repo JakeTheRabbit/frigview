@@ -1,5 +1,6 @@
 package io.frigview.app
 
+import android.content.res.Configuration
 import android.net.Uri
 import android.view.LayoutInflater
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,8 +21,10 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -32,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -212,6 +216,7 @@ fun SwipeableLiveWallScreen(
     reconnectEpoch: Int,
     onSwitchSite: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    onToggleFavorite: (String, String) -> Unit,
     onOpenScrub: (String, String, Long) -> Unit,
     onOpenFullScreen: (String, String) -> Unit,
 ) {
@@ -234,45 +239,71 @@ fun SwipeableLiveWallScreen(
     HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
         val site = sites.getOrNull(page) ?: settings.activeSite()
         LiveWallPage(
+            settings = settings,
             site = site,
+            allCameras = cameras,
             cameras = cameras[site.id].orEmpty(),
             events = events[site.id].orEmpty(),
             motion = activeMotion[site.id].orEmpty(),
+            allMotion = activeMotion,
             gridColumns = settings.gridColumns,
             autoBringToTop = settings.autoBringActiveToTop,
             reconnectEpoch = reconnectEpoch,
             onOpenSettings = onOpenSettings,
-            onOpenScrub = { cam, ts -> onOpenScrub(site.id, cam, ts) },
-            onOpenFullScreen = { cam -> onOpenFullScreen(site.id, cam) },
+            onToggleFavorite = onToggleFavorite,
+            onOpenScrub = onOpenScrub,
+            onOpenFullScreen = onOpenFullScreen,
         )
     }
 }
 
 @Composable
 private fun LiveWallPage(
+    settings: AppSettings,
     site: SiteConfig,
+    allCameras: Map<String, List<CameraInfo>>,
     cameras: List<CameraInfo>,
     events: List<FrigateEvent>,
     motion: Map<String, List<String>>,
+    allMotion: Map<String, Map<String, List<String>>>,
     gridColumns: Int,
     autoBringToTop: Boolean,
     reconnectEpoch: Int,
     onOpenSettings: () -> Unit,
-    onOpenScrub: (String, Long) -> Unit,
-    onOpenFullScreen: (String) -> Unit,
+    onToggleFavorite: (String, String) -> Unit,
+    onOpenScrub: (String, String, Long) -> Unit,
+    onOpenFullScreen: (String, String) -> Unit,
 ) {
     var selectedGroup by remember(site.id) { mutableStateOf("All") }
-    val allGroups = remember(cameras) {
+    val allGroups = remember(cameras, settings.favoriteCameras) {
         val gs = linkedSetOf("All")
+        if (settings.favoriteCameras.isNotEmpty()) gs.add("★ Favorites")
         if (cameras.any { it.isOutdoor }) gs.add("Outdoor")
         cameras.forEach { c -> c.groups.forEach { gs.add(it) } }
         gs.toList()
     }
-    val filtered = remember(cameras, selectedGroup, motion, autoBringToTop) {
+
+    // Combined multi-site favorites list when "★ Favorites" is selected
+    val favoriteEntries = remember(settings.favoriteCameras, allCameras, settings.sites) {
+        settings.favoriteCameras.mapNotNull { key ->
+            val parts = key.split(":", limit = 2)
+            if (parts.size != 2) return@mapNotNull null
+            val s = settings.siteById(parts[0]) ?: return@mapNotNull null
+            val cam = allCameras[s.id]?.firstOrNull { it.id == parts[1] } ?: return@mapNotNull null
+            s to cam
+        }
+    }
+
+    val filtered = remember(cameras, selectedGroup, motion, autoBringToTop, settings.customCameraOrder[site.id]) {
+        val customOrder = settings.customCameraOrder[site.id].orEmpty()
+        val ordered = if (customOrder.isEmpty()) cameras else {
+            val idxMap = customOrder.withIndex().associate { it.value to it.index }
+            cameras.sortedBy { idxMap[it.id] ?: 999 }
+        }
         val base = when (selectedGroup) {
-            "All" -> cameras
-            "Outdoor" -> cameras.filter { it.isOutdoor }.ifEmpty { cameras }
-            else -> cameras.filter { selectedGroup in it.groups }
+            "All" -> ordered
+            "Outdoor" -> ordered.filter { it.isOutdoor }.ifEmpty { ordered }
+            else -> ordered.filter { selectedGroup in it.groups }
         }
         if (autoBringToTop && motion.isNotEmpty()) {
             base.sortedByDescending { if (motion[it.id].orEmpty().isNotEmpty()) 1 else 0 }
@@ -280,7 +311,28 @@ private fun LiveWallPage(
     }
 
     Column(modifier = Modifier.fillMaxSize().background(BgDark)) {
-        if (site.baseUrl.isBlank()) {
+        if (selectedGroup == "★ Favorites" && favoriteEntries.isNotEmpty()) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(gridColumns),
+                contentPadding = PaddingValues(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
+            ) {
+                items(favoriteEntries, key = { "fav:${it.first.id}:${it.second.id}" }) { (favSite, cam) ->
+                    CameraLiveCard(
+                        site = favSite,
+                        camera = cam,
+                        activeLabels = allMotion[favSite.id]?.get(cam.id).orEmpty(),
+                        reconnectEpoch = reconnectEpoch,
+                        isFavorite = true,
+                        onToggleFavorite = { onToggleFavorite(favSite.id, cam.id) },
+                        onClick = { onOpenScrub(favSite.id, cam.id, System.currentTimeMillis() / 1000L - 45) },
+                        onDoubleClick = { onOpenFullScreen(favSite.id, cam.id) },
+                    )
+                }
+            }
+        } else if (site.baseUrl.isBlank()) {
             Box(Modifier.fillMaxWidth().weight(1f).padding(24.dp), contentAlignment = Alignment.Center) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = PanelDark),
@@ -327,13 +379,16 @@ private fun LiveWallPage(
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
                 items(filtered, key = { "${site.id}:${it.id}" }) { cam ->
+                    val favKey = "${site.id}:${cam.id}"
                     CameraLiveCard(
                         site = site,
                         camera = cam,
                         activeLabels = motion[cam.id].orEmpty(),
                         reconnectEpoch = reconnectEpoch,
-                        onClick = { onOpenScrub(cam.id, System.currentTimeMillis() / 1000L - 45) },
-                        onDoubleClick = { onOpenFullScreen(cam.id) },
+                        isFavorite = favKey in settings.favoriteCameras,
+                        onToggleFavorite = { onToggleFavorite(site.id, cam.id) },
+                        onClick = { onOpenScrub(site.id, cam.id, System.currentTimeMillis() / 1000L - 45) },
+                        onDoubleClick = { onOpenFullScreen(site.id, cam.id) },
                     )
                 }
             }
@@ -354,7 +409,7 @@ private fun LiveWallPage(
                         modifier = Modifier
                             .width(120.dp)
                             .height(66.dp)
-                            .clickable { onOpenScrub(ev.camera, ev.startTime.toLong() - 5) },
+                            .clickable { onOpenScrub(site.id, ev.camera, ev.startTime.toLong() - 5) },
                     ) {
                         Box(Modifier.fillMaxSize()) {
                             AsyncImage(
@@ -421,6 +476,8 @@ fun CameraLiveCard(
     onClick: () -> Unit,
     onDoubleClick: () -> Unit,
     modifier: Modifier = Modifier,
+    isFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
 ) {
     val isMoving = activeLabels.isNotEmpty()
     val hasPerson = "person" in activeLabels
@@ -471,6 +528,14 @@ fun CameraLiveCard(
                         fontSize = 9.sp,
                     )
                 } else {
+                    if (onToggleFavorite != null) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = "Favorite",
+                            tint = if (isFavorite) WarnAmber else TextMuted,
+                            modifier = Modifier.size(15.dp).clickable { onToggleFavorite() },
+                        )
+                    }
                     Icon(
                         imageVector = Icons.Default.Fullscreen,
                         contentDescription = "Fullscreen",
@@ -662,103 +727,387 @@ private fun StatusBadge(text: String, color: Color) {
 @Composable
 fun AlertsInboxScreen(
     settings: AppSettings,
+    cameras: Map<String, List<CameraInfo>>,
     onScrub: (String, String, Long) -> Unit,
-    onAllowCar: (PendingAlert) -> Unit,
+    onMarkKnownAlert: (PendingAlert, String, String?, Boolean) -> Unit,
+    onMarkKnownEvent: (FrigateEvent, String, String?, Boolean) -> Unit,
+    onToggleRetain: (FrigateEvent, (Boolean) -> Unit) -> Unit,
+    onDeleteEvent: (FrigateEvent, (Boolean) -> Unit) -> Unit,
+    onSnooze: (Int) -> Unit,
     onDismiss: (String) -> Unit,
     onDismissAll: () -> Unit,
+    onToast: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showSearch by remember { mutableStateOf(false) }
     var filterSiteId by remember { mutableStateOf<String?>(null) }
+
+    // Event Search state
+    var searchText by remember { mutableStateOf("") }
+    var searchLabel by remember { mutableStateOf<String?>(null) }
+    var searchDays by remember { mutableIntStateOf(7) }
+    var searchExportAudio by remember { mutableStateOf(true) }
+    var searchResults by remember { mutableStateOf<List<FrigateEvent>>(emptyList()) }
+    var searchLoading by remember { mutableStateOf(false) }
+
+    // Mark Known dialog target (either an alert or a search event)
+    var knownAlertTarget by remember { mutableStateOf<PendingAlert?>(null) }
+    var knownEventTarget by remember { mutableStateOf<FrigateEvent?>(null) }
+
+    val activeSite = filterSiteId?.let { settings.siteById(it) } ?: settings.activeSite()
+
+    fun runSearch() {
+        scope.launch {
+            searchLoading = true
+            val after = System.currentTimeMillis() / 1000L - searchDays * 86_400L
+            val labels = searchLabel?.let { listOf(it) } ?: emptyList()
+            val raw = FrigateApi.searchEvents(
+                site = activeSite,
+                labels = labels,
+                afterSec = after,
+                limit = 80,
+            )
+            val q = searchText.trim().lowercase()
+            searchResults = if (q.isBlank()) raw else raw.filter { ev ->
+                ev.camera.lowercase().contains(q) ||
+                    ev.label.lowercase().contains(q) ||
+                    (ev.subLabel?.lowercase()?.contains(q) == true) ||
+                    (ev.plate?.lowercase()?.contains(q) == true) ||
+                    (ev.description?.lowercase()?.contains(q) == true) ||
+                    ev.zones.any { it.lowercase().contains(q) }
+            }
+            searchLoading = false
+        }
+    }
+
+    LaunchedEffect(showSearch, activeSite.id, searchLabel, searchDays) {
+        if (showSearch) runSearch()
+    }
+
     val alerts = remember(settings.pendingAlerts, filterSiteId) {
         if (filterSiteId == null) settings.pendingAlerts
         else settings.pendingAlerts.filter { it.siteId == filterSiteId }
     }
 
+    val nowSec = System.currentTimeMillis() / 1000L
+    val snoozeRemainingMin = ((settings.notifPrefs.snoozeUntilEpochSec - nowSec) / 60L).coerceAtLeast(0L)
+
     Column(Modifier.fillMaxSize().background(BgDark)) {
-        if (alerts.isEmpty()) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = LiveGreen, modifier = Modifier.size(44.dp))
-                    Spacer(Modifier.height(10.dp))
-                    Text("No unacknowledged alerts", color = TextBright, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Approaches stay here until you dismiss them.", color = TextMuted, fontSize = 12.sp)
+        // Main scrollable list (Alerts or Event Search)
+        if (!showSearch) {
+            if (alerts.isEmpty()) {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = LiveGreen, modifier = Modifier.size(44.dp))
+                        Spacer(Modifier.height(10.dp))
+                        Text("No unacknowledged alerts", color = TextBright, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Approaches stay here until you dismiss them.", color = TextMuted, fontSize = 12.sp)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(alerts, key = { it.id }) { alert ->
+                        val border = if (alert.isPerson) AlarmRed else WarnAmber
+                        val alertSite = SettingsRepository.siteConfig(alert.siteId)
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardDark),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.5.dp, border),
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Surface(color = AccentCyan, shape = RoundedCornerShape(4.dp)) {
+                                        Text(
+                                            text = (alert.siteName.ifBlank { settings.siteById(alert.siteId)?.name ?: alert.siteId }).uppercase(),
+                                            color = BgDark,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(alert.kindLabel, color = border, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                    Text("${formatClock(alert.timestampSec)} · ${formatAgo(alert.timestampSec)}", color = TextMuted, fontSize = 11.sp)
+                                }
+                                Text(friendlyCameraName(alert.camera), color = TextBright, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                if (!alert.thumbPath.isNullOrBlank() && File(alert.thumbPath).exists()) {
+                                    AsyncImage(
+                                        model = File(alert.thumbPath),
+                                        contentDescription = alert.kindLabel,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp)),
+                                    )
+                                }
+                                if (!alert.description.isNullOrBlank()) Text(alert.description, color = TextMuted, fontSize = 12.sp)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    item {
+                                        Button(
+                                            onClick = { onScrub(alert.siteId, alert.camera, alert.timestampSec - 5) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                        ) { Text("Scrub", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                                    }
+                                    item {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                val s = (alert.timestampSec - 5).coerceAtLeast(0L)
+                                                val e = (alert.endTimeSec ?: (alert.timestampSec + 25)) + 5
+                                                scope.launch {
+                                                    onToast("Exporting event clip…")
+                                                    val r = MediaSaver.saveClipToGallery(context, alertSite, alert.camera, s, e, searchExportAudio)
+                                                    onToast(if (r.isSuccess) "Saved event MP4 to Movies/FrigView" else "Event export failed")
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                        ) {
+                                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Export", fontSize = 11.sp)
+                                        }
+                                    }
+                                    item {
+                                        OutlinedButton(
+                                            onClick = { knownAlertTarget = alert },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                        ) {
+                                            Icon(Icons.Default.Label, contentDescription = null, tint = LiveGreen, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Mark Known", color = TextBright, fontSize = 11.sp)
+                                        }
+                                    }
+                                    item {
+                                        TextButton(onClick = { onDismiss(alert.id) }) { Text("Dismiss", color = AlarmRed, fontSize = 11.sp) }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                items(alerts, key = { it.id }) { alert ->
-                    val border = if (alert.isPerson) AlarmRed else WarnAmber
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CardDark),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.5.dp, border),
-                    ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Surface(color = AccentCyan, shape = RoundedCornerShape(4.dp)) {
-                                    Text(
-                                        text = (alert.siteName.ifBlank { settings.siteById(alert.siteId)?.name ?: alert.siteId }).uppercase(),
-                                        color = BgDark,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            // Event Search & History Mode
+            Column(Modifier.fillMaxWidth().weight(1f)) {
+                if (searchLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = AccentCyan, trackColor = CardDark)
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(searchResults, key = { "${it.siteId}:${it.id}" }) { ev ->
+                        val evSite = SettingsRepository.siteConfig(ev.siteId)
+                        val durSec = ((ev.endTime ?: (ev.startTime + 15.0)) - ev.startTime).toLong().coerceAtLeast(3L)
+                        Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(10.dp)) {
+                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AsyncImage(
+                                        model = FrigateApi.thumbnailUrl(evSite, ev.id),
+                                        contentDescription = ev.label,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.size(84.dp, 54.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black),
                                     )
-                                }
-                                Spacer(Modifier.width(6.dp))
-                                Text(alert.kindLabel, color = border, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                                Text("${formatClock(alert.timestampSec)} · ${formatAgo(alert.timestampSec)}", color = TextMuted, fontSize = 11.sp)
-                            }
-                            Text(friendlyCameraName(alert.camera), color = TextBright, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            if (!alert.thumbPath.isNullOrBlank() && File(alert.thumbPath).exists()) {
-                                AsyncImage(
-                                    model = File(alert.thumbPath),
-                                    contentDescription = alert.kindLabel,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp)),
-                                )
-                            }
-                            if (!alert.description.isNullOrBlank()) Text(alert.description, color = TextMuted, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = { onScrub(alert.siteId, alert.camera, alert.timestampSec - 5) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                ) { Text("Scrub", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                                if (!alert.isPerson) {
-                                    OutlinedButton(onClick = { onAllowCar(alert) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                                        Text("Allow Car", color = TextBright, fontSize = 12.sp)
+                                    Column(Modifier.weight(1f)) {
+                                        val titleText = buildString {
+                                            append(ev.label.uppercase())
+                                            if (!ev.subLabel.isNullOrBlank()) append(" · ${ev.subLabel}")
+                                            if (!ev.plate.isNullOrBlank()) append(" (${ev.plate})")
+                                        }
+                                        Text(titleText, color = if (ev.label == "person") AlarmRed else WarnAmber, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        Text("${friendlyCameraName(ev.camera)} · ${durSec}s", color = TextBright, fontSize = 12.sp)
+                                        Text(formatDayClock(ev.startTime.toLong()), color = TextMuted, fontSize = 10.sp)
+                                    }
+                                    IconButton(
+                                        onClick = { onToggleRetain(ev) { if (it) runSearch() } },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (ev.retainIndefinitely) Icons.Default.Star else Icons.Default.StarBorder,
+                                            contentDescription = "Retain",
+                                            tint = if (ev.retainIndefinitely) WarnAmber else TextMuted,
+                                        )
                                     }
                                 }
-                                Spacer(Modifier.weight(1f))
-                                TextButton(onClick = { onDismiss(alert.id) }) { Text("Dismiss", color = AlarmRed, fontSize = 12.sp) }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    item {
+                                        FilledTonalButton(
+                                            onClick = { onScrub(ev.siteId, ev.camera, ev.startTime.toLong() - 3) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) { Text("Scrub", fontSize = 10.sp) }
+                                    }
+                                    item {
+                                        Button(
+                                            onClick = {
+                                                val s = (ev.startTime.toLong() - 2).coerceAtLeast(0L)
+                                                val e = (ev.endTime?.toLong() ?: (ev.startTime.toLong() + 20)) + 2
+                                                scope.launch {
+                                                    val aud = if (searchExportAudio) "with audio" else "no audio"
+                                                    onToast("Exporting ${ev.label} event ($aud)…")
+                                                    val r = MediaSaver.saveClipToGallery(context, evSite, ev.camera, s, e, searchExportAudio)
+                                                    onToast(if (r.isSuccess) "Saved event MP4 ($aud)" else "Export failed")
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) { Text("Export", fontWeight = FontWeight.Bold, fontSize = 10.sp) }
+                                    }
+                                    item {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                val s = (ev.startTime.toLong() - 2).coerceAtLeast(0L)
+                                                val e = (ev.endTime?.toLong() ?: (ev.startTime.toLong() + 20)) + 2
+                                                scope.launch {
+                                                    onToast("Preparing event to share…")
+                                                    val r = MediaSaver.shareClip(context, evSite, ev.camera, s, e, searchExportAudio)
+                                                    if (r.isFailure) onToast("Share failed")
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) { Text("Share", fontSize = 10.sp) }
+                                    }
+                                    item {
+                                        OutlinedButton(
+                                            onClick = { knownEventTarget = ev },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) { Text("Mark Known", color = LiveGreen, fontSize = 10.sp) }
+                                    }
+                                    item {
+                                        TextButton(
+                                            onClick = { onDeleteEvent(ev) { if (it) runSearch() } },
+                                            contentPadding = PaddingValues(horizontal = 6.dp),
+                                        ) { Text("Delete", color = AlarmRed, fontSize = 10.sp) }
+                                    }
+                                }
                             }
+                        }
+                    }
+                }
+
+                // Bottom-docked Search & Filter controls
+                Column(
+                    modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = searchText,
+                            onValueChange = { searchText = it },
+                            placeholder = { Text("Filter plate, person, camera, zone…", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilledTonalButton(onClick = { runSearch() }, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                            Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        items(listOf(null to "All", "person" to "Person", "car" to "Car", "dog" to "Dog", "package" to "Package", "license_plate" to "Plate")) { (lbl, txt) ->
+                            FilterChip(selected = searchLabel == lbl, onClick = { searchLabel = lbl }, label = { Text(txt, fontSize = 10.sp) })
+                        }
+                        items(listOf(1 to "24h", 7 to "7d", 30 to "30d")) { (d, txt) ->
+                            FilterChip(selected = searchDays == d, onClick = { searchDays = d }, label = { Text(txt, fontSize = 10.sp) })
+                        }
+                        item {
+                            FilterChip(
+                                selected = searchExportAudio,
+                                onClick = { searchExportAudio = !searchExportAudio },
+                                label = { Text(if (searchExportAudio) "Export Audio: ON" else "Export: No Audio", fontSize = 10.sp) },
+                            )
                         }
                     }
                 }
             }
         }
 
-        // Bottom thumb bar: instance filters + Dismiss All
+        // One-Tap Snooze Bar (bottom thumb zone)
+        LazyRow(
+            modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 10.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (snoozeRemainingMin > 0L) {
+                item {
+                    AssistChip(
+                        onClick = { onSnooze(0) },
+                        leadingIcon = { Icon(Icons.Default.NotificationsOff, contentDescription = null, tint = WarnAmber, modifier = Modifier.size(14.dp)) },
+                        label = { Text("Snoozed ${snoozeRemainingMin}m · Tap to Resume", fontSize = 11.sp, color = WarnAmber) },
+                    )
+                }
+            } else {
+                item { Text("Snooze:", color = TextMuted, fontSize = 11.sp) }
+                items(listOf(15 to "15m", 60 to "1h", 240 to "4h")) { (m, txt) ->
+                    AssistChip(onClick = { onSnooze(m) }, label = { Text(txt, fontSize = 11.sp, color = TextBright) })
+                }
+            }
+        }
+
+        // Bottom thumb bar: Alerts vs Search Events + Instance Filters + Dismiss All
         Row(
             modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            LazyRow(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item {
-                    FilterChip(selected = filterSiteId == null, onClick = { filterSiteId = null }, label = { Text("All", fontSize = 12.sp) })
-                }
+            FilterChip(
+                selected = !showSearch,
+                onClick = { showSearch = false },
+                label = { Text("Alerts (${settings.pendingAlerts.size})", fontSize = 11.sp) },
+            )
+            FilterChip(
+                selected = showSearch,
+                onClick = { showSearch = true },
+                label = { Text("Search Events", fontSize = 11.sp) },
+            )
+            LazyRow(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                item { FilterChip(selected = filterSiteId == null, onClick = { filterSiteId = null }, label = { Text("All", fontSize = 11.sp) }) }
                 items(settings.sites, key = { it.id }) { s ->
-                    FilterChip(selected = filterSiteId == s.id, onClick = { filterSiteId = s.id }, label = { Text(s.name, fontSize = 12.sp) })
+                    FilterChip(selected = filterSiteId == s.id, onClick = { filterSiteId = s.id }, label = { Text(s.name, fontSize = 11.sp) })
                 }
             }
-            if (settings.pendingAlerts.isNotEmpty()) {
-                TextButton(onClick = onDismissAll) { Text("Dismiss All", color = AlarmRed, fontWeight = FontWeight.SemiBold) }
+            if (!showSearch && settings.pendingAlerts.isNotEmpty()) {
+                TextButton(onClick = onDismissAll, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Text("Clear", color = AlarmRed, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                }
             }
         }
+    }
+
+    // Mark Known dialog for Alert
+    knownAlertTarget?.let { a ->
+        MarkKnownEntityDialog(
+            title = if (a.isPerson) "Mark Person Known" else "Mark Vehicle Known",
+            isPerson = a.isPerson,
+            defaultLabel = a.plate ?: "",
+            defaultPlate = a.plate,
+            thumbModel = a.thumbPath?.takeIf { File(it).exists() }?.let(::File),
+            onDismiss = { knownAlertTarget = null },
+            onConfirm = { lbl, plate, notify ->
+                onMarkKnownAlert(a, lbl, plate, notify)
+                knownAlertTarget = null
+            },
+        )
+    }
+
+    // Mark Known dialog for Search Event
+    knownEventTarget?.let { ev ->
+        val evSite = SettingsRepository.siteConfig(ev.siteId)
+        val isPerson = ev.label == "person"
+        MarkKnownEntityDialog(
+            title = if (isPerson) "Mark Person Known" else "Mark Vehicle Known",
+            isPerson = isPerson,
+            defaultLabel = ev.subLabel ?: ev.plate ?: "",
+            defaultPlate = ev.plate,
+            thumbModel = FrigateApi.thumbnailUrl(evSite, ev.id),
+            onDismiss = { knownEventTarget = null },
+            onConfirm = { lbl, plate, notify ->
+                onMarkKnownEvent(ev, lbl, plate, notify)
+                knownEventTarget = null
+            },
+        )
     }
 }
 
@@ -779,6 +1128,8 @@ fun SplitScrubOverlay(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
     var windowStart by remember(target) { mutableStateOf(target.centerEpochSec - 1800L) }
     val windowDurationSec = 3600L
     val windowEnd = windowStart + windowDurationSec
@@ -796,291 +1147,522 @@ fun SplitScrubOverlay(
         buildVodPlayer(context, site, target.camera, windowStart, windowEnd, initialSeekMs)
     }
 
+    // Multi-camera Synchronized Scrub state (up to 4 cameras on the exact same clock)
+    var multiCamSync by remember { mutableStateOf(false) }
+    val syncCameras = remember(cameras, target.camera, multiCamSync) {
+        if (!multiCamSync) emptyList()
+        else {
+            val others = cameras.filter { it.id != target.camera && it.isOutdoor }.ifEmpty { cameras.filter { it.id != target.camera } }
+            others.take(3).map { it.id }
+        }
+    }
+    val extraSyncPlayers = remember(site.id, syncCameras, windowStart) {
+        syncCameras.map { camId ->
+            camId to buildVodPlayer(context, site, camId, windowStart, windowEnd, initialSeekMs).apply { volume = 0f }
+        }
+    }
+    DisposableEffect(extraSyncPlayers) {
+        onDispose { extraSyncPlayers.forEach { it.second.release() } }
+    }
+
     var isPlaying by remember { mutableStateOf(true) }
     var speed by remember { mutableStateOf(1f) }
     var positionMs by remember { mutableStateOf(initialSeekMs) }
-    var durationMs by remember { mutableStateOf(windowDurationSec * 1000L) }
     var dragging by remember { mutableStateOf(false) }
-    var exportStartSec by remember(site.id, target.camera) { mutableStateOf<Long?>(null) }
-    var exportEndSec by remember(site.id, target.camera) { mutableStateOf<Long?>(null) }
+
+    // Zoomable timeline state: index into SCRUB_ZOOM_SPANS_MS (0 = 1h .. 5 = 5s frame-level)
+    var zoomIndex by remember { mutableIntStateOf(0) }
+    var zoomCenterOffsetMs by remember { mutableStateOf(initialSeekMs) }
+
+    // Frame-accurate export [IN .. OUT] in epoch milliseconds
+    var exportStartMs by remember(site.id, target.camera) { mutableStateOf<Long?>(null) }
+    var exportEndMs by remember(site.id, target.camera) { mutableStateOf<Long?>(null) }
     var exportIncludeAudio by remember { mutableStateOf(true) }
+
+    fun seekAll(targetOffsetMs: Long) {
+        val clamped = targetOffsetMs.coerceIn(0L, windowDurationSec * 1000L)
+        positionMs = clamped
+        vodPlayer.seekTo(clamped)
+        extraSyncPlayers.forEach { it.second.seekTo(clamped) }
+    }
+
+    fun setAllPlaying(play: Boolean) {
+        if (play) {
+            vodPlayer.play()
+            extraSyncPlayers.forEach { it.second.play() }
+        } else {
+            vodPlayer.pause()
+            extraSyncPlayers.forEach { it.second.pause() }
+        }
+    }
+
+    fun setAllSpeed(nextSpeed: Float) {
+        speed = nextSpeed
+        vodPlayer.playbackParameters = PlaybackParameters(nextSpeed)
+        extraSyncPlayers.forEach { it.second.playbackParameters = PlaybackParameters(nextSpeed) }
+    }
 
     LaunchedEffect(vodPlayer) {
         while (true) {
             if (!dragging) {
                 positionMs = vodPlayer.currentPosition.coerceAtLeast(0L)
-                val d = vodPlayer.duration
-                if (d > 0) durationMs = d
                 isPlaying = vodPlayer.isPlaying
+                if (zoomIndex == 0) zoomCenterOffsetMs = positionMs
             }
-            delay(250)
+            delay(120)
         }
     }
     DisposableEffect(vodPlayer) { onDispose { vodPlayer.release() } }
 
-    val currentEpochSec = windowStart + positionMs / 1000L
+    val currentEpochMs = windowStart * 1000L + positionMs
+    val currentEpochSec = currentEpochMs / 1000L
     val activeCamInfo = cameras.firstOrNull { it.id == target.camera }
         ?: CameraInfo(target.camera, friendlyCameraName(target.camera), "${target.camera}_sub", target.camera, true)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgDark)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-    ) {
-        Box(modifier = Modifier.fillMaxWidth().weight(0.36f).background(Color.Black)) {
-            ZoomableBox(modifier = Modifier.fillMaxSize()) {
-                AndroidView(
-                    factory = { ctx ->
-                        (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null) as PlayerView).apply {
-                            useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            player = vodPlayer
+    val viewSpanMs = SCRUB_ZOOM_SPANS_MS[zoomIndex].first
+    val zoomLabel = SCRUB_ZOOM_SPANS_MS[zoomIndex].second
+    val windowStartMs = windowStart * 1000L
+    val windowEndMs = windowEnd * 1000L
+    val viewStartMs = if (zoomIndex == 0) {
+        windowStartMs
+    } else {
+        (windowStartMs + zoomCenterOffsetMs - viewSpanMs / 2L)
+            .coerceIn(windowStartMs, (windowEndMs - viewSpanMs).coerceAtLeast(windowStartMs))
+    }
+
+    val scrubControls: @Composable ColumnScope.() -> Unit = {
+        // 1. Zoomable Precision Timeline with draggable IN/OUT frame handles
+        PrecisionScrubTimeline(
+            viewStartMs = viewStartMs,
+            viewSpanMs = viewSpanMs,
+            currentEpochMs = currentEpochMs,
+            segments = segments,
+            events = windowEvents,
+            selectionStartMs = exportStartMs,
+            selectionEndMs = exportEndMs,
+            onScrubToMs = { epochMs, isDrag ->
+                dragging = isDrag
+                val offset = (epochMs - windowStartMs).coerceIn(0L, windowDurationSec * 1000L)
+                seekAll(offset)
+            },
+            onDragStartHandleMs = { epochMs ->
+                val clamped = epochMs.coerceIn(windowStartMs, windowEndMs)
+                exportStartMs = clamped
+                if (exportEndMs != null && exportEndMs!! <= clamped + 500L) {
+                    exportEndMs = (clamped + 2000L).coerceAtMost(windowEndMs)
+                }
+            },
+            onDragEndHandleMs = { epochMs ->
+                val clamped = epochMs.coerceIn(windowStartMs, windowEndMs)
+                exportEndMs = clamped
+                if (exportStartMs != null && exportStartMs!! >= clamped - 500L) {
+                    exportStartMs = (clamped - 2000L).coerceAtLeast(windowStartMs)
+                }
+            },
+            onPinchZoom = { factor ->
+                if (factor > 1.08f && zoomIndex < SCRUB_ZOOM_SPANS_MS.lastIndex) {
+                    zoomCenterOffsetMs = positionMs
+                    zoomIndex++
+                } else if (factor < 0.92f && zoomIndex > 0) {
+                    zoomCenterOffsetMs = positionMs
+                    zoomIndex--
+                }
+            },
+        )
+
+        // 2. Zoom & Frame-Stepping Row: Zoom -, Zoom label, Zoom +, -1f, +1f, Slow-mo/Speed
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalIconButton(
+                    onClick = {
+                        if (zoomIndex > 0) {
+                            zoomCenterOffsetMs = positionMs
+                            zoomIndex--
                         }
                     },
-                    update = { if (it.player !== vodPlayer) it.player = vodPlayer },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xA60A0C10))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("SCRUB", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 10.sp)
-                Text("${activeCamInfo.label} · ${formatDayClock(currentEpochSec)}", color = TextBright, fontSize = 11.sp)
-            }
-        }
-
-        Spacer(Modifier.height(3.dp))
-
-        Box(modifier = Modifier.fillMaxWidth().weight(0.32f).background(Color.Black)) {
-            ZoomableBox(modifier = Modifier.fillMaxSize(), onDoubleTap = { onOpenFullScreen(target.camera) }) {
-                LiveCameraPlayer(
-                    site = site,
-                    streamName = activeCamInfo.subStream,
-                    modifier = Modifier.fillMaxSize(),
-                    fillCrop = false,
-                    reconnectEpoch = reconnectEpoch,
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xA60A0C10))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(LiveGreen))
-                Text("LIVE · ${activeCamInfo.label}", color = TextBright, fontWeight = FontWeight.Bold, fontSize = 10.sp)
-            }
-        }
-
-        Column(
-            modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            EventMarkedTimelineBar(
-                windowStartSec = windowStart,
-                windowDurationSec = windowDurationSec,
-                segments = segments,
-                events = windowEvents,
-                currentEpochSec = currentEpochSec,
-                selectionStartSec = exportStartSec,
-                selectionEndSec = exportEndSec,
-            )
-            Slider(
-                value = (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
-                onValueChange = { frac -> dragging = true; positionMs = (frac * durationMs).toLong() },
-                onValueChangeFinished = { vodPlayer.seekTo(positionMs); dragging = false },
-                colors = SliderDefaults.colors(thumbColor = AccentCyan, activeTrackColor = AccentCyan),
-                modifier = Modifier.height(28.dp),
-            )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
+                    modifier = Modifier.size(28.dp),
+                ) { Icon(Icons.Default.ZoomOut, contentDescription = "Zoom out timeline", modifier = Modifier.size(16.dp)) }
+                Text(zoomLabel, color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                FilledTonalIconButton(
                     onClick = {
-                        val prev = windowEvents.lastOrNull { it.startTime.toLong() < currentEpochSec - 3 }
-                        if (prev != null) vodPlayer.seekTo(((prev.startTime.toLong() - 3 - windowStart).coerceAtLeast(0L)) * 1000L)
-                        else onToast("No earlier event in this hour")
+                        if (zoomIndex < SCRUB_ZOOM_SPANS_MS.lastIndex) {
+                            zoomCenterOffsetMs = positionMs
+                            zoomIndex++
+                        }
                     },
-                    modifier = Modifier.size(34.dp),
-                ) { Icon(Icons.Default.SkipPrevious, contentDescription = "Prev Event", tint = WarnAmber) }
-                TextButton(onClick = { vodPlayer.seekTo((vodPlayer.currentPosition - 10_000L).coerceAtLeast(0L)) }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                    Text("-10s", color = TextBright, fontSize = 12.sp)
-                }
-                FilledIconButton(
-                    onClick = { if (vodPlayer.isPlaying) vodPlayer.pause() else vodPlayer.play() },
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = AccentCyan, contentColor = BgDark),
-                    modifier = Modifier.size(38.dp),
-                ) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play/Pause") }
-                TextButton(onClick = { vodPlayer.seekTo(vodPlayer.currentPosition + 10_000L) }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                    Text("+10s", color = TextBright, fontSize = 12.sp)
-                }
-                IconButton(
-                    onClick = {
-                        val next = windowEvents.firstOrNull { it.startTime.toLong() > currentEpochSec + 3 }
-                        if (next != null) vodPlayer.seekTo(((next.startTime.toLong() - 3 - windowStart).coerceAtLeast(0L)) * 1000L)
-                        else onToast("No later event in this hour")
-                    },
-                    modifier = Modifier.size(34.dp),
-                ) { Icon(Icons.Default.SkipNext, contentDescription = "Next Event", tint = WarnAmber) }
+                    modifier = Modifier.size(28.dp),
+                ) { Icon(Icons.Default.ZoomIn, contentDescription = "Zoom in timeline", modifier = Modifier.size(16.dp)) }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(
                     onClick = {
-                        speed = when (speed) { 1f -> 2f; 2f -> 4f; else -> 1f }
-                        vodPlayer.playbackParameters = PlaybackParameters(speed)
+                        setAllPlaying(false)
+                        seekAll(positionMs - 66L)
                     },
-                    contentPadding = PaddingValues(horizontal = 6.dp),
-                ) { Text("${speed.toInt()}x", color = WarnAmber, fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                    contentPadding = PaddingValues(horizontal = 5.dp),
+                    modifier = Modifier.height(28.dp),
+                ) { Text("‹ 1f", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                TextButton(
+                    onClick = {
+                        setAllPlaying(false)
+                        seekAll(positionMs + 66L)
+                    },
+                    contentPadding = PaddingValues(horizontal = 5.dp),
+                    modifier = Modifier.height(28.dp),
+                ) { Text("1f ›", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                TextButton(
+                    onClick = {
+                        val next = when (speed) {
+                            0.25f -> 0.5f
+                            0.5f -> 1f
+                            1f -> 2f
+                            2f -> 4f
+                            else -> 0.25f
+                        }
+                        setAllSpeed(next)
+                    },
+                    contentPadding = PaddingValues(horizontal = 5.dp),
+                    modifier = Modifier.height(28.dp),
+                ) {
+                    val spdTxt = if (speed < 1f) "${speed}x" else "${speed.toInt()}x"
+                    Text(spdTxt, color = WarnAmber, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
             }
+        }
 
+        // 3. Transport row: Prev Event, -10s, Play/Pause, +10s, Next Event, Multi-Cam Sync
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = {
+                    val prev = windowEvents.lastOrNull { it.startTime.toLong() < currentEpochSec - 3 }
+                    if (prev != null) seekAll(((prev.startTime.toLong() - 3 - windowStart).coerceAtLeast(0L)) * 1000L)
+                    else onToast("No earlier event in this hour")
+                },
+                modifier = Modifier.size(32.dp),
+            ) { Icon(Icons.Default.SkipPrevious, contentDescription = "Prev Event", tint = WarnAmber) }
+            TextButton(onClick = { seekAll(positionMs - 10_000L) }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                Text("-10s", color = TextBright, fontSize = 11.sp)
+            }
+            FilledIconButton(
+                onClick = { setAllPlaying(!vodPlayer.isPlaying) },
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = AccentCyan, contentColor = BgDark),
+                modifier = Modifier.size(36.dp),
+            ) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play/Pause") }
+            TextButton(onClick = { seekAll(positionMs + 10_000L) }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                Text("+10s", color = TextBright, fontSize = 11.sp)
+            }
+            IconButton(
+                onClick = {
+                    val next = windowEvents.firstOrNull { it.startTime.toLong() > currentEpochSec + 3 }
+                    if (next != null) seekAll(((next.startTime.toLong() - 3 - windowStart).coerceAtLeast(0L)) * 1000L)
+                    else onToast("No later event in this hour")
+                },
+                modifier = Modifier.size(32.dp),
+            ) { Icon(Icons.Default.SkipNext, contentDescription = "Next Event", tint = WarnAmber) }
+            FilterChip(
+                selected = multiCamSync,
+                onClick = { multiCamSync = !multiCamSync },
+                label = { Text("Sync", fontSize = 10.sp) },
+                modifier = Modifier.height(28.dp),
+            )
+        }
+
+        // 4. Quick Event Select pills ("Tap an event to select its exact range & export")
+        if (windowEvents.isNotEmpty()) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                item { AssistChip(onClick = { windowStart -= 3600L }, label = { Text("← 1h", fontSize = 11.sp, color = TextBright) }) }
-                item { AssistChip(onClick = { windowStart += 3600L }, label = { Text("1h →", fontSize = 11.sp, color = TextBright) }) }
-                items((0..6).toList()) { d ->
-                    val lbl = when (d) { 0 -> "Today"; 1 -> "Yesterday"; else -> "-${d}d" }
-                    AssistChip(onClick = { windowStart = (System.currentTimeMillis() / 1000L - d * 86_400L) - 3600L }, label = { Text(lbl, fontSize = 11.sp, color = AccentCyan) })
+                items(windowEvents.take(12), key = { it.id }) { ev ->
+                    val evStartMs = ((ev.startTime - 2.0) * 1000.0).toLong().coerceIn(windowStartMs, windowEndMs)
+                    val evEndMs = (((ev.endTime ?: (ev.startTime + 15.0)) + 2.0) * 1000.0).toLong().coerceIn(evStartMs + 2000L, windowEndMs)
+                    val selected = exportStartMs == evStartMs && exportEndMs == evEndMs
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            exportStartMs = evStartMs
+                            exportEndMs = evEndMs
+                            zoomCenterOffsetMs = evStartMs - windowStartMs
+                            seekAll(evStartMs - windowStartMs)
+                            onToast("Selected ${ev.label} event (${(evEndMs - evStartMs) / 1000}s) — tap Export or drag handles")
+                        },
+                        label = { Text("${ev.label} ${formatClock(ev.startTime.toLong())}", fontSize = 10.sp) },
+                        modifier = Modifier.height(26.dp),
+                    )
                 }
             }
+        }
 
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(cameras.filter { it.isOutdoor }.ifEmpty { cameras }) { c ->
-                    FilterChip(selected = c.id == target.camera, onClick = { onSelectCamera(c.id) }, label = { Text(c.label, fontSize = 11.sp) })
-                }
-            }
-
-            // Clip Export Range Selector: Set Start, Set End, Clear, With/Without Audio toggle
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        // 5. Start Here / Finish Here / Clear / Audio ON-OFF Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(
+                onClick = {
+                    exportStartMs = currentEpochMs
+                    if (exportEndMs != null && exportEndMs!! <= currentEpochMs) {
+                        exportEndMs = (currentEpochMs + 30_000L).coerceAtMost(windowEndMs)
+                    }
+                    onToast("Start set: ${formatPreciseTime(currentEpochMs, zoomIndex >= 4)}")
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = if (exportStartMs != null) Color(0xFF14532D) else CardDark,
+                    contentColor = if (exportStartMs != null) LiveGreen else TextBright,
+                ),
             ) {
-                FilledTonalButton(
-                    onClick = {
-                        exportStartSec = currentEpochSec
-                        if (exportEndSec != null && exportEndSec!! <= currentEpochSec) {
-                            exportEndSec = currentEpochSec + 30
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (exportStartSec != null) Color(0xFF14532D) else CardDark,
-                        contentColor = if (exportStartSec != null) LiveGreen else TextBright,
-                    ),
-                ) {
-                    Text(
-                        text = exportStartSec?.let { "In ${formatClock(it)}" } ?: "Set Start",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                FilledTonalButton(
-                    onClick = {
-                        exportEndSec = currentEpochSec
-                        if (exportStartSec != null && exportStartSec!! >= currentEpochSec) {
-                            exportStartSec = currentEpochSec - 30
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (exportEndSec != null) Color(0xFF164E63) else CardDark,
-                        contentColor = if (exportEndSec != null) AccentCyan else TextBright,
-                    ),
-                ) {
-                    Text(
-                        text = exportEndSec?.let { "Out ${formatClock(it)}" } ?: "Set End",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                if (exportStartSec != null || exportEndSec != null) {
-                    TextButton(
-                        onClick = { exportStartSec = null; exportEndSec = null },
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                    ) { Text("Clear", color = TextMuted, fontSize = 10.sp) }
-                }
-                Spacer(Modifier.weight(1f))
-                FilledTonalButton(
-                    onClick = { exportIncludeAudio = !exportIncludeAudio },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (exportIncludeAudio) CardDark else Color(0xFF451A1E),
-                        contentColor = if (exportIncludeAudio) LiveGreen else WarnAmber,
-                    ),
-                ) {
-                    Text(
-                        text = if (exportIncludeAudio) "Audio: ON" else "No Audio",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                Text(
+                    text = exportStartMs?.let { "In ${formatPreciseTime(it, zoomIndex >= 4)}" } ?: "Start Here",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                )
             }
+            FilledTonalButton(
+                onClick = {
+                    exportEndMs = currentEpochMs
+                    if (exportStartMs != null && exportStartMs!! >= currentEpochMs) {
+                        exportStartMs = (currentEpochMs - 30_000L).coerceAtLeast(windowStartMs)
+                    }
+                    onToast("Finish set: ${formatPreciseTime(currentEpochMs, zoomIndex >= 4)}")
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = if (exportEndMs != null) Color(0xFF452B0F) else CardDark,
+                    contentColor = if (exportEndMs != null) WarnAmber else TextBright,
+                ),
+            ) {
+                Text(
+                    text = exportEndMs?.let { "Out ${formatPreciseTime(it, zoomIndex >= 4)}" } ?: "Finish Here",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            if (exportStartMs != null || exportEndMs != null) {
+                TextButton(
+                    onClick = { exportStartMs = null; exportEndMs = null },
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) { Text("Clear", color = TextMuted, fontSize = 10.sp) }
+            }
+            Spacer(Modifier.weight(1f))
+            FilledTonalButton(
+                onClick = { exportIncludeAudio = !exportIncludeAudio },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = if (exportIncludeAudio) CardDark else Color(0xFF451A1E),
+                    contentColor = if (exportIncludeAudio) LiveGreen else WarnAmber,
+                ),
+            ) {
+                Text(if (exportIncludeAudio) "Audio: ON" else "No Audio", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            }
+        }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalButton(onClick = onClose, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Back", fontSize = 11.sp)
-                }
-                if (site.haToken.isNotBlank() && site.floodlightsEntity.isNotBlank()) {
-                    FilledTonalButton(
-                        onClick = onToggleFloodlights,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (haState.floodlightsOn) WarnAmber else CardDark,
-                            contentColor = if (haState.floodlightsOn) BgDark else WarnAmber,
-                        ),
-                    ) { Text(if (haState.floodlightsOn) "Lights ON" else "Lights", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                }
-                if (site.haToken.isNotBlank() && site.alarmsEntity.isNotBlank()) {
-                    FilledTonalButton(
-                        onClick = onToggleAlarms,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (haState.alarmsOn) AlarmRed else Color(0xFF451A1E),
-                            contentColor = Color.White,
-                        ),
-                    ) { Text(if (haState.alarmsOn) "STOP" else "Alarm", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                }
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = { onOpenFullScreen(target.camera) }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.Fullscreen, contentDescription = "Full screen", tint = AccentCyan, modifier = Modifier.size(20.dp))
-                }
-                IconButton(
-                    onClick = {
-                        val s = exportStartSec ?: (currentEpochSec - 15)
-                        val e = exportEndSec ?: (currentEpochSec + 45)
-                        val dur = (maxOf(s, e) - minOf(s, e)).coerceAtLeast(2)
-                        scope.launch {
-                            onToast("Exporting ${dur}s clip (${if (exportIncludeAudio) "with audio" else "muted"})…")
-                            val r = MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)
-                            onToast(if (r.isSuccess) "Saved MP4 to Movies/FrigView" else "Clip export failed")
-                        }
-                    },
-                    modifier = Modifier.size(34.dp),
-                ) { Icon(Icons.Default.Download, contentDescription = "Export Clip", tint = TextBright, modifier = Modifier.size(20.dp)) }
-                IconButton(
-                    onClick = {
-                        val s = exportStartSec ?: (currentEpochSec - 15)
-                        val e = exportEndSec ?: (currentEpochSec + 45)
-                        val dur = (maxOf(s, e) - minOf(s, e)).coerceAtLeast(2)
-                        scope.launch {
-                            onToast("Preparing ${dur}s clip (${if (exportIncludeAudio) "with audio" else "muted"})…")
-                            val r = MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio)
-                            if (r.isFailure) onToast("Share clip failed")
-                        }
-                    },
-                    modifier = Modifier.size(34.dp),
-                ) { Icon(Icons.Default.Share, contentDescription = "Share Clip", tint = TextBright, modifier = Modifier.size(20.dp)) }
+        // 6. Time jump & camera chips
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            item { AssistChip(onClick = { windowStart -= 3600L; zoomIndex = 0 }, label = { Text("← 1h", fontSize = 10.sp, color = TextBright) }) }
+            item { AssistChip(onClick = { windowStart += 3600L; zoomIndex = 0 }, label = { Text("1h →", fontSize = 10.sp, color = TextBright) }) }
+            items((0..6).toList()) { d ->
+                val lbl = when (d) { 0 -> "Today"; 1 -> "Yesterday"; else -> "-${d}d" }
+                AssistChip(onClick = { windowStart = (System.currentTimeMillis() / 1000L - d * 86_400L) - 3600L; zoomIndex = 0 }, label = { Text(lbl, fontSize = 10.sp, color = AccentCyan) })
             }
+            items(cameras.filter { it.isOutdoor }.ifEmpty { cameras }) { c ->
+                FilterChip(selected = c.id == target.camera, onClick = { onSelectCamera(c.id) }, label = { Text(c.label, fontSize = 10.sp) })
+            }
+        }
+
+        // 7. Bottom Action Row: Back, HA Lights/Alarm, Fullscreen, Export, Share
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilledTonalButton(onClick = onClose, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(3.dp))
+                Text("Back", fontSize = 11.sp)
+            }
+            if (site.haToken.isNotBlank() && site.floodlightsEntity.isNotBlank()) {
+                FilledTonalButton(
+                    onClick = onToggleFloodlights,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (haState.floodlightsOn) WarnAmber else CardDark,
+                        contentColor = if (haState.floodlightsOn) BgDark else WarnAmber,
+                    ),
+                ) { Text(if (haState.floodlightsOn) "Lights ON" else "Lights", fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+            }
+            if (site.haToken.isNotBlank() && site.alarmsEntity.isNotBlank()) {
+                FilledTonalButton(
+                    onClick = onToggleAlarms,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (haState.alarmsOn) AlarmRed else Color(0xFF451A1E),
+                        contentColor = Color.White,
+                    ),
+                ) { Text(if (haState.alarmsOn) "STOP" else "Alarm", fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = { onOpenFullScreen(target.camera) }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Fullscreen, contentDescription = "Full screen", tint = AccentCyan, modifier = Modifier.size(20.dp))
+            }
+            IconButton(
+                onClick = {
+                    val s = (exportStartMs?.div(1000L)) ?: (currentEpochSec - 15)
+                    val e = (exportEndMs?.div(1000L)) ?: (s + 60)
+                    val dur = (maxOf(s, e) - minOf(s, e)).coerceAtLeast(2)
+                    scope.launch {
+                        onToast("Exporting ${dur}s clip (${if (exportIncludeAudio) "with audio" else "muted"})…")
+                        val r = MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)
+                        onToast(if (r.isSuccess) "Saved MP4 to Movies/FrigView" else "Clip export failed")
+                    }
+                },
+                modifier = Modifier.size(34.dp),
+            ) { Icon(Icons.Default.Download, contentDescription = "Export Clip", tint = TextBright, modifier = Modifier.size(20.dp)) }
+            IconButton(
+                onClick = {
+                    val s = (exportStartMs?.div(1000L)) ?: (currentEpochSec - 15)
+                    val e = (exportEndMs?.div(1000L)) ?: (s + 60)
+                    val dur = (maxOf(s, e) - minOf(s, e)).coerceAtLeast(2)
+                    scope.launch {
+                        onToast("Preparing ${dur}s clip (${if (exportIncludeAudio) "with audio" else "muted"})…")
+                        val r = MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio)
+                        if (r.isFailure) onToast("Share clip failed")
+                    }
+                },
+                modifier = Modifier.size(34.dp),
+            ) { Icon(Icons.Default.Share, contentDescription = "Share Clip", tint = TextBright, modifier = Modifier.size(20.dp)) }
+        }
+    }
+
+    val videoPane: @Composable BoxScope.() -> Unit = {
+        if (multiCamSync && extraSyncPlayers.isNotEmpty()) {
+            // 2x2 Synchronized Multi-Camera Scrub Grid
+            val allSync = listOf(target.camera to vodPlayer) + extraSyncPlayers
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                allSync.chunked(2).forEach { rowItems ->
+                    Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        rowItems.forEach { (camId, player) ->
+                            Box(Modifier.weight(1f).fillMaxHeight().background(Color.Black)) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null) as PlayerView).apply {
+                                            useController = false
+                                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                            this.player = player
+                                        }
+                                    },
+                                    update = { if (it.player !== player) it.player = player },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Text(
+                                    text = "SYNC · ${friendlyCameraName(camId)}",
+                                    color = AccentCyan,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color(0xA60A0C10))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.fillMaxWidth().weight(0.55f).background(Color.Black)) {
+                    ZoomableBox(modifier = Modifier.fillMaxSize()) {
+                        AndroidView(
+                            factory = { ctx ->
+                                (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null) as PlayerView).apply {
+                                    useController = false
+                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    player = vodPlayer
+                                }
+                            },
+                            update = { if (it.player !== vodPlayer) it.player = vodPlayer },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xA60A0C10))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("SCRUB", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                        Text("${activeCamInfo.label} · ${formatDayClock(currentEpochSec)}", color = TextBright, fontSize = 11.sp)
+                    }
+                }
+                Spacer(Modifier.height(3.dp))
+                Box(modifier = Modifier.fillMaxWidth().weight(0.45f).background(Color.Black)) {
+                    ZoomableBox(modifier = Modifier.fillMaxSize(), onDoubleTap = { onOpenFullScreen(target.camera) }) {
+                        LiveCameraPlayer(
+                            site = site,
+                            streamName = activeCamInfo.subStream,
+                            modifier = Modifier.fillMaxSize(),
+                            fillCrop = false,
+                            reconnectEpoch = reconnectEpoch,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xA60A0C10))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(LiveGreen))
+                        Text("LIVE · ${activeCamInfo.label}", color = TextBright, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                    }
+                }
+            }
+        }
+    }
+
+    if (isLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Box(Modifier.weight(1f).fillMaxHeight(), content = videoPane)
+            Column(
+                modifier = Modifier
+                    .width(300.dp)
+                    .fillMaxHeight()
+                    .background(PanelDark)
+                    .verticalScroll(rememberScrollState())
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.Bottom),
+                content = scrubControls,
+            )
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Box(Modifier.fillMaxWidth().weight(1f), content = videoPane)
+            Column(
+                modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                content = scrubControls,
+            )
         }
     }
 }
@@ -1089,21 +1671,33 @@ fun SplitScrubOverlay(
 fun SettingsScreen(
     settings: AppSettings,
     cameras: Map<String, List<CameraInfo>>,
+    siteStats: Map<String, FrigateStats>,
+    onRefreshStats: (String) -> Unit,
     onAddSite: (String) -> Unit,
     onRemoveSite: (String) -> Unit,
     onSaveSite: (SiteConfig) -> Unit,
     onToggleAutoTop: () -> Unit,
+    onToggleBiometric: (Boolean) -> Unit,
+    onMoveCameraOrder: (String, String, Int) -> Unit,
+    onTogglePrivacy: (String, String, String, Boolean) -> Unit,
+    onImportConfig: (String) -> Unit,
     onUpdateNotif: ((NotificationPrefs) -> NotificationPrefs) -> Unit,
     onAddPlate: (String, String) -> Unit,
     onRemovePlate: (String) -> Unit,
     onCaptureParked: (String, String, String) -> Unit,
     onImportPhoto: (Uri, String) -> Unit,
     onRemoveCar: (String) -> Unit,
+    onToast: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     var newSiteName by remember { mutableStateOf("") }
     var plateInput by remember { mutableStateOf("") }
     var plateLabelInput by remember { mutableStateOf("") }
     var carLabelInput by remember { mutableStateOf("") }
+    var ssidInput by remember { mutableStateOf("") }
+    var showQrConfigDialog by remember { mutableStateOf(false) }
+
+    val currentWifiSsid = remember { WifiSsidHelper.currentSsid(context) }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -1115,12 +1709,47 @@ fun SettingsScreen(
     }
 
     val prefs = settings.notifPrefs
+    val activeSite = settings.activeSite()
+    val activeCams = cameras[activeSite.id].orEmpty()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(BgDark),
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // 0. System Health & Storage Card
+        item {
+            FrigateHealthCard(
+                siteName = activeSite.name,
+                stats = siteStats[activeSite.id],
+                onRefresh = { onRefreshStats(activeSite.id) },
+            )
+        }
+
+        // 0b. Security, Biometric Lock & QR/JSON Config Backup
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("App Security & Backup", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    SettingSwitch(
+                        title = "Biometric App Lock",
+                        subtitle = "Require fingerprint, face, or PIN when opening FrigView",
+                        checked = settings.biometricLockEnabled,
+                        onCheckedChange = onToggleBiometric,
+                    )
+                    Button(
+                        onClick = { showQrConfigDialog = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = CardDark, contentColor = AccentCyan),
+                    ) {
+                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export / Import Config (QR Code & JSON)", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
         // 1. Frigate Instances Manager (Add / Edit / Remove any number of Frigate servers!)
         item {
             Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
@@ -1158,24 +1787,63 @@ fun SettingsScreen(
             )
         }
 
-        // 2. Smart Notifications & Live Wall Behavior
+        // 2. Smart Notifications, Wi-Fi Auto-Mode & Live Wall Behavior
         item {
             Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Live Wall & Smart Notifications", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Live Wall, Wi-Fi Mode & Notifications", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     SettingSwitch("Auto-Bring Active Cameras to Top", "Float cameras with moving person/car to top of grid", settings.autoBringActiveToTop) { onToggleAutoTop() }
                     HorizontalDivider(color = CardDark)
                     SettingSwitch("Background Alert Monitor", "Polls enabled Frigate instances for security alerts", prefs.enabled) { v -> onUpdateNotif { it.copy(enabled = v) } }
                     SettingSwitch("Outdoor Cameras Only", "Ignore indoor motion", prefs.outdoorOnly) { v -> onUpdateNotif { it.copy(outdoorOnly = v) } }
                     SettingSwitch("Alert on People", null, prefs.peopleEnabled) { v -> onUpdateNotif { it.copy(peopleEnabled = v) } }
-                    SettingSwitch("Alert on Unknown Vehicles", "Filters out allowed plates & parked cars", prefs.vehiclesEnabled) { v -> onUpdateNotif { it.copy(vehiclesEnabled = v) } }
+                    SettingSwitch("Alert on Unknown Vehicles", "Filters out known plates & parked cars", prefs.vehiclesEnabled) { v -> onUpdateNotif { it.copy(vehiclesEnabled = v) } }
                     SettingSwitch("Night Mode Only", "18:00–06:00 or when Night Mode is armed", prefs.nightModeOnly) { v -> onUpdateNotif { it.copy(nightModeOnly = v) } }
                     SettingSwitch("Gentle Notification Sound", null, prefs.gentleSound) { v -> onUpdateNotif { it.copy(gentleSound = v) } }
                     SettingSwitch("Vibrate", null, prefs.vibrate) { v -> onUpdateNotif { it.copy(vibrate = v) } }
 
-                    val activeSite = settings.activeSite()
-                    val activeCams = cameras[activeSite.id].orEmpty()
+                    HorizontalDivider(color = CardDark)
+                    SettingSwitch(
+                        title = "Auto-Mute on Trusted Wi-Fi",
+                        subtitle = "Automatically silence alerts when connected to your trusted Wi-Fi SSIDs (zero GPS drain)",
+                        checked = prefs.autoMuteOnTrustedWifi,
+                        onCheckedChange = { v -> onUpdateNotif { it.copy(autoMuteOnTrustedWifi = v) } },
+                    )
+                    if (currentWifiSsid != null && currentWifiSsid !in prefs.trustedWifiSsids) {
+                        OutlinedButton(
+                            onClick = { onUpdateNotif { it.copy(trustedWifiSsids = (it.trustedWifiSsids + currentWifiSsid).distinct()) } },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("+ Add Current Wi-Fi: $currentWifiSsid", color = AccentCyan, fontSize = 12.sp) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = ssidInput,
+                            onValueChange = { ssidInput = it },
+                            label = { Text("Trusted Wi-Fi SSID") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(onClick = {
+                            val s = ssidInput.trim()
+                            if (s.isNotEmpty()) {
+                                onUpdateNotif { it.copy(trustedWifiSsids = (it.trustedWifiSsids + s).distinct()) }
+                                ssidInput = ""
+                            }
+                        }) { Text("Add") }
+                    }
+                    prefs.trustedWifiSsids.forEach { ssid ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Wifi, contentDescription = null, tint = LiveGreen, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(ssid, color = TextBright, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { onUpdateNotif { it.copy(trustedWifiSsids = it.trustedWifiSsids - ssid) } }) {
+                                Text("Remove", color = AlarmRed, fontSize = 11.sp)
+                            }
+                        }
+                    }
+
                     if (activeCams.isNotEmpty()) {
+                        HorizontalDivider(color = CardDark)
                         Text("Mute Specific Cameras on ${activeSite.name}:", color = TextMuted, fontSize = 12.sp)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(activeCams) { cam ->
@@ -1198,13 +1866,51 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Allowed Vehicles
+        // 2b. Custom Camera Order & Per-Camera Privacy Toggles
+        if (activeCams.isNotEmpty()) {
+            item {
+                val customOrder = settings.customCameraOrder[activeSite.id].orEmpty()
+                val orderedCams = if (customOrder.isEmpty()) activeCams else {
+                    val idxMap = customOrder.withIndex().associate { it.value to it.index }
+                    activeCams.sortedBy { idxMap[it.id] ?: 999 }
+                }
+                Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Camera Order & Privacy · ${activeSite.name}", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("Reorder cameras on the Live Wall or toggle Frigate Detect/Record/Snapshots.", color = TextMuted, fontSize = 11.sp)
+                        orderedCams.forEach { cam ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(CardDark).padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(cam.label, color = TextBright, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { onMoveCameraOrder(activeSite.id, cam.id, -1) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move up", tint = AccentCyan, modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { onMoveCameraOrder(activeSite.id, cam.id, 1) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move down", tint = AccentCyan, modifier = Modifier.size(18.dp))
+                                }
+                                TextButton(
+                                    onClick = { onTogglePrivacy(activeSite.id, cam.id, "detect", false) },
+                                    contentPadding = PaddingValues(horizontal = 4.dp),
+                                ) { Text("Pause", color = WarnAmber, fontSize = 10.sp) }
+                                TextButton(
+                                    onClick = { onTogglePrivacy(activeSite.id, cam.id, "detect", true) },
+                                    contentPadding = PaddingValues(horizontal = 4.dp),
+                                ) { Text("Resume", color = LiveGreen, fontSize = 10.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Known Vehicles & People
         item {
-            val activeSite = settings.activeSite()
-            val activeCams = cameras[activeSite.id].orEmpty()
             Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Allowed Vehicles (No Alerts)", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Known Vehicles & People", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(value = plateInput, onValueChange = { plateInput = it }, label = { Text("Plate") }, singleLine = true, modifier = Modifier.weight(1f))
                         OutlinedTextField(value = plateLabelInput, onValueChange = { plateLabelInput = it }, label = { Text("Label") }, singleLine = true, modifier = Modifier.weight(1.2f))
@@ -1220,6 +1926,11 @@ fun SettingsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Text(ap.plate, color = AccentCyan, fontWeight = FontWeight.Bold)
                             if (ap.label.isNotBlank()) Text("  —  ${ap.label}", color = TextBright)
+                            Text(
+                                text = if (ap.notifyOnMatch) " · Notify" else " · Quiet",
+                                color = if (ap.notifyOnMatch) WarnAmber else LiveGreen,
+                                fontSize = 11.sp,
+                            )
                             Spacer(Modifier.weight(1f))
                             TextButton(onClick = { onRemovePlate(ap.plate) }) { Text("Remove", color = AlarmRed, fontSize = 12.sp) }
                         }
@@ -1255,7 +1966,9 @@ fun SettingsScreen(
                             }
                             Column(Modifier.weight(1f)) {
                                 Text(car.label, color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text(if (car.isParked) "Parked · ${car.camera?.let(::friendlyCameraName) ?: ""}" else "Reference Car Image", color = TextMuted, fontSize = 11.sp)
+                                val kind = if (car.entityType == "person") "Person" else if (car.isParked) "Parked Vehicle" else "Vehicle"
+                                val notifyTag = if (car.notifyOnMatch) "Notify: ON" else "Quiet"
+                                Text("$kind · $notifyTag", color = if (car.notifyOnMatch) WarnAmber else TextMuted, fontSize = 11.sp)
                             }
                             TextButton(onClick = { onRemoveCar(car.id) }) { Text("Remove", color = AlarmRed, fontSize = 11.sp) }
                         }
@@ -1263,6 +1976,14 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showQrConfigDialog) {
+        ConfigExportImportDialog(
+            onImportJson = onImportConfig,
+            onToast = onToast,
+            onDismiss = { showQrConfigDialog = false },
+        )
     }
 }
 

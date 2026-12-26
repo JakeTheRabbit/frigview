@@ -203,9 +203,28 @@ object FrigateApi {
         site: SiteConfig,
         cameras: List<String> = emptyList(),
         limit: Int = 35,
+    ): List<FrigateEvent> = searchEvents(site = site, cameras = cameras, limit = limit)
+
+    suspend fun searchEvents(
+        site: SiteConfig,
+        cameras: List<String> = emptyList(),
+        labels: List<String> = emptyList(),
+        zones: List<String> = emptyList(),
+        subLabels: List<String> = emptyList(),
+        afterSec: Long? = null,
+        beforeSec: Long? = null,
+        limit: Int = 60,
     ): List<FrigateEvent> {
-        val camParam = if (cameras.isNotEmpty()) "&cameras=${cameras.joinToString(",")}" else ""
-        val text = getText(site, "/api/events?limit=$limit$camParam") ?: return emptyList()
+        val params = buildList {
+            add("limit=$limit")
+            if (cameras.isNotEmpty()) add("cameras=${cameras.joinToString(",")}")
+            if (labels.isNotEmpty()) add("labels=${labels.joinToString(",")}")
+            if (zones.isNotEmpty()) add("zones=${zones.joinToString(",")}")
+            if (subLabels.isNotEmpty()) add("sub_labels=${subLabels.joinToString(",")}")
+            if (afterSec != null) add("after=$afterSec")
+            if (beforeSec != null) add("before=$beforeSec")
+        }.joinToString("&")
+        val text = getText(site, "/api/events?$params") ?: return emptyList()
         val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return emptyList()
         return arr.mapNotNull { el ->
             val o = el.jsonObject
@@ -227,6 +246,7 @@ object FrigateApi {
             }?.takeIf { it.isNotBlank() }
             val boxNorm = data?.get("box")?.jsonArray?.mapNotNull { it.jsonPrimitive.floatOrNull }?.takeIf { it.size == 4 }
             val desc = data?.get("description")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val evZones = o["zones"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
             FrigateEvent(
                 id = id,
                 siteId = site.id,
@@ -240,8 +260,83 @@ object FrigateApi {
                 description = desc,
                 hasClip = o["has_clip"]?.jsonPrimitive?.booleanOrNull ?: true,
                 hasSnapshot = o["has_snapshot"]?.jsonPrimitive?.booleanOrNull ?: true,
+                retainIndefinitely = o["retain_indefinitely"]?.jsonPrimitive?.booleanOrNull ?: false,
+                zones = evZones,
             )
         }
+    }
+
+    suspend fun setEventRetain(site: SiteConfig, eventId: String, retain: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            if (base(site).isBlank()) return@withContext false
+            ensureLogin(site)
+            val url = "${base(site)}/api/events/$eventId/retain"
+            val req = if (retain) {
+                Request.Builder().url(url).post("".toRequestBody(jsonMedia)).build()
+            } else {
+                Request.Builder().url(url).delete().build()
+            }
+            runCatching { NetworkClients.okHttp.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        }
+
+    suspend fun deleteEvent(site: SiteConfig, eventId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (base(site).isBlank()) return@withContext false
+            ensureLogin(site)
+            val url = "${base(site)}/api/events/$eventId"
+            val req = Request.Builder().url(url).delete().build()
+            runCatching { NetworkClients.okHttp.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        }
+
+    suspend fun setEventSubLabel(site: SiteConfig, eventId: String, subLabel: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (base(site).isBlank() || subLabel.isBlank()) return@withContext false
+            ensureLogin(site)
+            val url = "${base(site)}/api/events/$eventId/sub_label"
+            val body = buildJsonObject { put("subLabel", subLabel.trim()) }.toString()
+            val req = Request.Builder().url(url).post(body.toRequestBody(jsonMedia)).build()
+            runCatching { NetworkClients.okHttp.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        }
+
+    suspend fun setCameraToggle(site: SiteConfig, camera: String, feature: String, enabled: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            if (base(site).isBlank()) return@withContext false
+            ensureLogin(site)
+            val state = if (enabled) "ON" else "OFF"
+            val url = "${base(site)}/api/$camera/$feature/set/$state"
+            val req = Request.Builder().url(url).post("".toRequestBody(jsonMedia)).build()
+            runCatching { NetworkClients.okHttp.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        }
+
+    suspend fun fetchStats(site: SiteConfig): FrigateStats? {
+        val text = getText(site, "/api/stats") ?: return null
+        val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+        val detectors = mutableMapOf<String, Double>()
+        root["detectors"]?.jsonObject?.forEach { (name, v) ->
+            v.jsonObject["inference_speed"]?.jsonPrimitive?.doubleOrNull?.let { detectors[name] = it }
+        }
+        val storageObj = root["service"]?.jsonObject?.get("storage")?.jsonObject
+        val recStorage = storageObj?.entries?.firstOrNull { it.key.contains("recordings") || it.key.contains("frigate") }?.value?.jsonObject
+            ?: storageObj?.values?.firstOrNull()?.jsonObject
+        val usedMb = recStorage?.get("used")?.jsonPrimitive?.doubleOrNull
+        val freeMb = recStorage?.get("free")?.jsonPrimitive?.doubleOrNull
+        val totalMb = recStorage?.get("total")?.jsonPrimitive?.doubleOrNull
+
+        val camFps = mutableMapOf<String, Double>()
+        val offline = mutableListOf<String>()
+        root["cameras"]?.jsonObject?.forEach { (cam, v) ->
+            val fps = v.jsonObject["camera_fps"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+            camFps[cam] = fps
+            if (fps <= 0.01) offline.add(cam)
+        }
+        return FrigateStats(
+            detectorInferenceMs = detectors,
+            storageUsedGb = usedMb?.div(1024.0),
+            storageFreeGb = freeMb?.div(1024.0),
+            storageTotalGb = totalMb?.div(1024.0),
+            cameraFps = camFps,
+            offlineCameras = offline,
+        )
     }
 
     fun mseWsUrl(site: SiteConfig, streamName: String): String {
