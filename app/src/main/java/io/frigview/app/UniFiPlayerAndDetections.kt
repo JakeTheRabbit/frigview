@@ -110,121 +110,34 @@ fun AlertsInboxScreen(
     val snoozeRemainingMin = ((settings.notifPrefs.snoozeUntilEpochSec - nowSec) / 60L).coerceAtLeast(0L)
 
     Column(Modifier.fillMaxSize().background(BgDark)) {
-        // 1. UniFi Detections Header + Site Cycle + Snooze Pill
+        // 1. Passive Read-Only Top Status Header
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("Detections", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
-            if (settings.sites.size > 1) {
-                Surface(
-                    color = CardDark,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.dp, UniFiHairline),
-                    modifier = Modifier.clickable {
-                        val ids = listOf<String?>(null) + settings.sites.map { it.id }
-                        val idx = ids.indexOf(filterSiteId)
-                        filterSiteId = ids[(idx + 1) % ids.size]
-                    },
-                ) {
-                    Text(
-                        text = filterSiteId?.let { settings.siteById(it)?.name } ?: "All Sites",
-                        color = TextBright,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    )
-                }
-            }
-            Surface(
-                color = WarnAmber.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)),
-                modifier = Modifier.clickable {
-                    if (snoozeRemainingMin > 0L) onSnooze(0) else onSnooze(60)
-                },
-            ) {
-                Text(
-                    text = if (snoozeRemainingMin > 0L) "Snoozed ${snoozeRemainingMin}m ✕" else "Snooze 1h",
-                    color = WarnAmber,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                )
-            }
-        }
-
-        // 2. "Find Anything" Search Bar
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedTextField(
-                value = searchText,
-                onValueChange = { searchText = it; if (showAlertsOnly && it.isNotBlank()) showAlertsOnly = false },
-                placeholder = { Text("Find plate, person, camera, zone…", fontSize = 12.sp, color = TextMuted) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextMuted, modifier = Modifier.size(18.dp)) },
-                trailingIcon = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(end = 6.dp)) {
-                        Text(
-                            text = "${searchDays}d",
-                            color = UniFiBlueSoft,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable {
-                                searchDays = when (searchDays) { 1 -> 7; 7 -> 30; else -> 1 }
-                                showAlertsOnly = false
-                            }.padding(horizontal = 4.dp),
-                        )
-                        IconButton(onClick = { showAlertsOnly = false; runSearch() }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", tint = UniFiBlueSoft, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = CardDark,
-                    unfocusedContainerColor = CardDark,
-                    focusedBorderColor = AccentCyan,
-                    unfocusedBorderColor = UniFiHairline,
-                ),
-                modifier = Modifier.weight(1f),
+            Text(
+                text = if (showAlertsOnly) "Alerts · ${filterSiteId?.let { settings.siteById(it)?.name } ?: "All Sites"}" else "Detections · ${activeSite.name}",
+                color = TextBright,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+            )
+            Text(
+                text = if (showAlertsOnly) "${alerts.size} unread" else "${searchResults.size} found · ${searchDays}d",
+                color = UniFiBlueSoft,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
             )
         }
 
-        // 3. Smart Filter Pills
-        LazyRow(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            item { UniFiFilterPill("All", !showAlertsOnly && searchLabel == null) { showAlertsOnly = false; searchLabel = null } }
-            item {
-                val label = if (settings.pendingAlerts.isNotEmpty()) "Alerts (${settings.pendingAlerts.size})" else "Alerts"
-                UniFiFilterPill(label, showAlertsOnly, badgeRed = settings.pendingAlerts.isNotEmpty()) { showAlertsOnly = true }
-            }
-            items(listOf("person" to "Person", "car" to "Vehicle", "license_plate" to "Plate", "dog" to "Animal", "package" to "Package")) { (lbl, txt) ->
-                UniFiFilterPill(txt, !showAlertsOnly && searchLabel == lbl) { showAlertsOnly = false; searchLabel = lbl }
-            }
-            item { UniFiFilterPill(if (searchExportAudio) "Audio ON" else "No Audio", searchExportAudio) { searchExportAudio = !searchExportAudio } }
-            if (showAlertsOnly && settings.pendingAlerts.isNotEmpty()) {
-                item {
-                    Surface(color = AlarmRed.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp), modifier = Modifier.clickable { onDismissAll() }) {
-                        Text("Clear All", color = AlarmRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                    }
-                }
-            }
-        }
-
-        // 4. Clean Obsidian Event / Alert Cards
+        // 2. Scrollable Event / Alert Cards
         if (showAlertsOnly) {
             if (alerts.isEmpty()) {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = LiveGreen, modifier = Modifier.size(40.dp))
                         Text("All caught up", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        Text("Tap 'All' above to browse all Frigate detections.", color = TextMuted, fontSize = 12.sp)
+                        Text("Tap 'All' below to browse all Frigate detections.", color = TextMuted, fontSize = 12.sp)
                     }
                 }
             } else {
@@ -415,6 +328,86 @@ fun AlertsInboxScreen(
                     }
                 }
             }
+        }
+
+        // 3. Bottom-Docked Thumb Filters + Search Bar (100% in thumb reach!)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF0D1016))
+                .border(BorderStroke(1.dp, UniFiHairline))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item { UniFiFilterPill("All", !showAlertsOnly && searchLabel == null) { showAlertsOnly = false; searchLabel = null } }
+                item {
+                    val label = if (settings.pendingAlerts.isNotEmpty()) "Alerts (${settings.pendingAlerts.size})" else "Alerts"
+                    UniFiFilterPill(label, showAlertsOnly, badgeRed = settings.pendingAlerts.isNotEmpty()) { showAlertsOnly = true }
+                }
+                items(listOf("person" to "Person", "car" to "Vehicle", "license_plate" to "Plate", "dog" to "Animal", "package" to "Package")) { (lbl, txt) ->
+                    UniFiFilterPill(txt, !showAlertsOnly && searchLabel == lbl) { showAlertsOnly = false; searchLabel = lbl }
+                }
+                item { UniFiFilterPill(if (searchExportAudio) "Audio ON" else "No Audio", searchExportAudio) { searchExportAudio = !searchExportAudio } }
+                item {
+                    Surface(
+                        color = WarnAmber.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)),
+                        modifier = Modifier.clickable {
+                            if (snoozeRemainingMin > 0L) onSnooze(0) else onSnooze(60)
+                        },
+                    ) {
+                        Text(
+                            text = if (snoozeRemainingMin > 0L) "Snoozed ${snoozeRemainingMin}m ✕" else "Snooze 1h",
+                            color = WarnAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+                if (showAlertsOnly && settings.pendingAlerts.isNotEmpty()) {
+                    item {
+                        Surface(color = AlarmRed.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp), modifier = Modifier.clickable { onDismissAll() }) {
+                            Text("Clear All", color = AlarmRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = searchText,
+                onValueChange = { searchText = it; if (showAlertsOnly && it.isNotBlank()) showAlertsOnly = false },
+                placeholder = { Text("Find plate, person, camera, zone…", fontSize = 12.sp, color = TextMuted) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextMuted, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(end = 6.dp)) {
+                        Text(
+                            text = "${searchDays}d",
+                            color = UniFiBlueSoft,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                searchDays = when (searchDays) { 1 -> 7; 7 -> 30; else -> 1 }
+                                showAlertsOnly = false
+                            }.padding(horizontal = 4.dp),
+                        )
+                        IconButton(onClick = { showAlertsOnly = false; runSearch() }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", tint = UniFiBlueSoft, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CardDark,
+                    unfocusedContainerColor = CardDark,
+                    focusedBorderColor = AccentCyan,
+                    unfocusedBorderColor = UniFiHairline,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 

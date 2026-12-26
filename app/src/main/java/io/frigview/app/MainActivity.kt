@@ -207,13 +207,29 @@ private fun FrigViewRoot(
                     containerColor = BgDark,
                     topBar = { OfflineStatusBanner(settings = settings, online = online) },
                     bottomBar = {
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(BgDark)
                                 .navigationBarsPadding()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            BottomThumbControlBar(
+                                settings = settings,
+                                online = online,
+                                onSwitchSite = { vm.switchSite(it) },
+                                onToggleMode = {
+                                    val next = if (settings.securityMode == SecurityMode.DAY) SecurityMode.NIGHT else SecurityMode.DAY
+                                    vm.setSecurityMode(next)
+                                },
+                                onCycleGrid = {
+                                    val next = when (settings.gridColumns) { 1 -> 2; 2 -> 3; else -> 1 }
+                                    vm.setGridColumns(next)
+                                },
+                                onRefresh = { vm.refreshAllSites() },
+                            )
+
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(22.dp),
@@ -224,7 +240,7 @@ private fun FrigViewRoot(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
                                     horizontalArrangement = Arrangement.SpaceAround,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -243,7 +259,7 @@ private fun FrigViewRoot(
                                                 .clip(RoundedCornerShape(15.dp))
                                                 .background(if (selected) AccentCyan.copy(alpha = 0.16f) else Color.Transparent)
                                                 .clickable { tab = idx }
-                                                .padding(horizontal = 18.dp, vertical = 5.dp),
+                                                .padding(horizontal = 18.dp, vertical = 4.dp),
                                         ) {
                                             if (idx == 2 && settings.pendingAlerts.isNotEmpty()) {
                                                 BadgedBox(

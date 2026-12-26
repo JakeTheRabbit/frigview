@@ -271,6 +271,34 @@ fun SplitScrubOverlay(
     }
 
     val scrubControls: @Composable ColumnScope.() -> Unit = {
+        // 0. Bottom-Thumb Navigation & View Mode Row (Back | Split | Sync 4x | Full | PiP — zero buttons at top!)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFF171C26))
+                    .border(1.dp, UniFiHairline, RoundedCornerShape(999.dp))
+                    .clickable { onClose() }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(14.dp))
+                Text("Back", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                VideoGlassPill("Split", splitMode && !multiCamSync) { splitMode = !splitMode; if (splitMode) multiCamSync = false }
+                VideoGlassPill("Sync 4x", multiCamSync) { multiCamSync = !multiCamSync }
+                VideoGlassPill("Full", false) { onOpenFullScreen(target.camera) }
+                VideoGlassPill("PiP", false) { onEnterPip() }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -723,31 +751,20 @@ fun SplitScrubOverlay(
             }
         }
 
+        // Passive top-left camera label only (ZERO clickable buttons at the top!)
         Row(
-            modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(UniFiGlass)
+                .border(1.dp, UniFiHairline, RoundedCornerShape(999.dp))
+                .padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(UniFiGlass)
-                    .border(1.dp, UniFiHairline, RoundedCornerShape(999.dp))
-                    .clickable { onClose() }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(14.dp))
-                Text(activeCamInfo.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                VideoGlassPill("Split", splitMode && !multiCamSync) { splitMode = !splitMode; if (splitMode) multiCamSync = false }
-                VideoGlassPill("Sync 4x", multiCamSync) { multiCamSync = !multiCamSync }
-                VideoGlassPill("Full", false) { onOpenFullScreen(target.camera) }
-                VideoGlassPill("PiP", false) { onEnterPip() }
-            }
+            Text(activeCamInfo.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+            Text("· ${site.name}", color = TextMuted, fontSize = 10.sp)
         }
     }
 

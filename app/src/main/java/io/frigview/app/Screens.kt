@@ -128,90 +128,116 @@ fun BottomThumbControlBar(
     onCycleGrid: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    Surface(color = PanelDark, tonalElevation = 2.dp) {
-        Column {
-            HorizontalDivider(color = Color(0xFF232B3A))
-            Row(
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xE6141822),
+        border = BorderStroke(1.dp, UniFiHairline),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            LazyRow(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF0B0E14))
+                    .border(1.dp, UniFiHairline, RoundedCornerShape(12.dp))
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // Dynamic scrollable Frigate instance pills (1, 2, 3+ instances)
-                LazyRow(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(CardDark)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(settings.sites, key = { it.id }) { site ->
-                        val selected = settings.activeSiteId == site.id
-                        val isUp = online[site.id] == true
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) AccentCyan else Color.Transparent)
-                                .clickable { onSwitchSite(site.id) }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (isUp) {
-                                            if (selected) Color(0xFF064E3B) else LiveGreen
-                                        } else Color(0xFF64748B)
-                                    )
-                            )
-                            Text(
-                                text = site.name,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = if (selected) BgDark else TextBright,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-
-                val isNight = settings.securityMode == SecurityMode.NIGHT
-                Surface(
-                    color = if (isNight) Color(0xFF991B1B) else CardDark,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.clickable { onToggleMode() },
-                ) {
+                items(settings.sites, key = { it.id }) { site ->
+                    val selected = settings.activeSiteId == site.id
+                    val isUp = online[site.id] == true
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) AccentCyan else Color.Transparent)
+                            .clickable { onSwitchSite(site.id) }
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Icon(
-                            imageVector = if (isNight) Icons.Default.Nightlight else Icons.Default.WbSunny,
-                            contentDescription = null,
-                            tint = if (isNight) Color.White else WarnAmber,
-                            modifier = Modifier.size(15.dp),
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isUp) {
+                                        if (selected) Color.White else LiveGreen
+                                    } else Color(0xFF64748B)
+                                )
                         )
                         Text(
-                            text = if (isNight) "Night" else "Day",
+                            text = site.name,
+                            fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isNight) Color.White else TextBright,
+                            color = if (selected) Color.White else TextMuted,
+                            maxLines = 1,
                         )
                     }
                 }
+            }
 
-                IconButton(onClick = onCycleGrid, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.GridView, contentDescription = "Grid", tint = TextBright, modifier = Modifier.size(19.dp))
+            val isNight = settings.securityMode == SecurityMode.NIGHT
+            Surface(
+                color = if (isNight) AlarmRed.copy(alpha = 0.24f) else CardDark,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (isNight) AlarmRed.copy(alpha = 0.55f) else UniFiHairline),
+                modifier = Modifier.clickable { onToggleMode() },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isNight) Icons.Default.Nightlight else Icons.Default.WbSunny,
+                        contentDescription = "Day/Night",
+                        tint = if (isNight) Color.White else WarnAmber,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (isNight) "Night" else "Day",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isNight) Color.White else TextBright,
+                    )
                 }
-                IconButton(onClick = onRefresh, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextMuted, modifier = Modifier.size(19.dp))
+            }
+
+            Surface(
+                color = CardDark,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, UniFiHairline),
+                modifier = Modifier.clickable { onCycleGrid() },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(Icons.Default.GridView, contentDescription = "Grid", tint = TextBright, modifier = Modifier.size(14.dp))
+                    Text("${settings.gridColumns}x", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = UniFiBlueSoft)
                 }
+            }
+
+            Surface(
+                color = CardDark,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, UniFiHairline),
+                modifier = Modifier.clickable { onRefresh() },
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Refresh",
+                    tint = TextMuted,
+                    modifier = Modifier.padding(7.dp).size(15.dp),
+                )
             }
         }
     }
@@ -356,61 +382,20 @@ private fun LiveWallPage(
     val isNight = settings.securityMode == SecurityMode.NIGHT
 
     Column(modifier = Modifier.fillMaxSize().background(BgDark)) {
-        // 1. Sleek UniFi Protect Dashboard Header
+        // 1. Passive Read-Only Top Status Strip (ZERO buttons at top — all controls live at the bottom!)
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .clickable {
-                        if (settings.sites.size > 1) {
-                            val idx = settings.sites.indexOfFirst { it.id == site.id }
-                            val next = settings.sites[(idx + 1) % settings.sites.size]
-                            onSwitchSite(next.id)
-                        }
-                    }
-                    .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) LiveGreen else TextMuted))
-                Text(site.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                if (settings.sites.size > 1) {
-                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Switch NVR", tint = TextMuted, modifier = Modifier.size(18.dp))
-                }
+                Box(Modifier.size(7.dp).clip(CircleShape).background(if (isOnline) LiveGreen else TextMuted))
+                Text(site.name, color = TextBright, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
-            Spacer(Modifier.weight(1f))
-            Surface(
-                color = AccentCyan.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(999.dp),
-                modifier = Modifier.clickable { onRefresh() },
-            ) {
-                Text(statusBadge, color = UniFiBlueSoft, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
-            }
-            Surface(
-                color = if (isNight) AlarmRed.copy(alpha = 0.22f) else CardDark,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, if (isNight) AlarmRed.copy(alpha = 0.5f) else UniFiHairline),
-                modifier = Modifier.clickable { onToggleMode() },
-            ) {
-                Icon(
-                    imageVector = if (isNight) Icons.Default.Nightlight else Icons.Default.WbSunny,
-                    contentDescription = "Day/Night",
-                    tint = if (isNight) Color.White else WarnAmber,
-                    modifier = Modifier.padding(6.dp).size(15.dp),
-                )
-            }
-            Surface(
-                color = CardDark,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, UniFiHairline),
-                modifier = Modifier.clickable { onCycleGrid() },
-            ) {
-                Icon(Icons.Default.GridView, contentDescription = "Grid", tint = TextBright, modifier = Modifier.padding(6.dp).size(15.dp))
-            }
+            Text(statusBadge, color = UniFiBlueSoft, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
         }
 
         // 2. Hero Active Camera + Seamless Grid
