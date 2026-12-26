@@ -148,14 +148,13 @@ fun MarkKnownEntityDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = PanelDark,
+        containerColor = Color(0xFF161B26),
+        shape = RoundedCornerShape(18.dp),
         title = {
-            Text(
-                text = title,
-                color = AccentCyan,
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
-            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(text = title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("Syncs to Frigate", color = UniFiBlueSoft, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -219,7 +218,8 @@ fun MarkKnownEntityDialog(
                     val cleanLabel = label.trim().ifBlank { if (isPerson) "Known Person" else "Known Vehicle" }
                     onConfirm(cleanLabel, plate.trim().takeIf { it.isNotBlank() }, notifyNextTime)
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
+                shape = RoundedCornerShape(10.dp),
             ) {
                 Text("Save Known", fontWeight = FontWeight.Bold)
             }

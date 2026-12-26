@@ -55,12 +55,15 @@ class MainActivity : FragmentActivity() {
         setContent {
             val darkScheme = darkColorScheme(
                 primary = AccentCyan,
+                onPrimary = Color.White,
                 secondary = LiveGreen,
+                onSecondary = Color.White,
                 background = BgDark,
                 surface = PanelDark,
-                onPrimary = BgDark,
+                surfaceVariant = CardDark,
                 onBackground = TextBright,
                 onSurface = TextBright,
+                onSurfaceVariant = TextMuted,
             )
             val unlocked by isUnlockedState.collectAsState()
             val isInPip by isInPipModeState.collectAsState()
@@ -188,6 +191,8 @@ private fun FrigViewRoot(
                     cameras = cameras[t.siteId].orEmpty(),
                     haState = haState[t.siteId] ?: HaSecuritySnapshot(),
                     reconnectEpoch = reconnectEpoch,
+                    isInPipMode = isInPipMode,
+                    onEnterPip = onEnterPip,
                     onSelectCamera = { cam -> vm.openScrub(t.siteId, cam, t.centerEpochSec) },
                     onOpenFullScreen = { cam -> vm.openFullScreen(t.siteId, cam) },
                     onToggleAlarms = { vm.toggleAlarms(t.siteId) },
@@ -202,58 +207,43 @@ private fun FrigViewRoot(
                     containerColor = BgDark,
                     topBar = { OfflineStatusBanner(settings = settings, online = online) },
                     bottomBar = {
-                        Column(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(BgDark)
-                                .navigationBarsPadding(),
+                                .navigationBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                         ) {
-                            BottomThumbControlBar(
-                                settings = settings,
-                                online = online,
-                                onSwitchSite = { vm.switchSite(it) },
-                                onToggleMode = {
-                                    val next = if (settings.securityMode == SecurityMode.DAY) SecurityMode.NIGHT else SecurityMode.DAY
-                                    vm.setSecurityMode(next)
-                                },
-                                onCycleGrid = {
-                                    val next = when (settings.gridColumns) { 1 -> 2; 2 -> 3; else -> 1 }
-                                    vm.setGridColumns(next)
-                                },
-                                onRefresh = { vm.refreshAllSites() },
-                            )
-                            // Floating UniFi-style Glass Navigation Pill
                             Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(22.dp),
-                                color = Color(0xE6141822),
+                                color = Color(0xF0141822),
                                 border = BorderStroke(1.dp, UniFiHairline),
+                                shadowElevation = 10.dp,
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
                                     horizontalArrangement = Arrangement.SpaceAround,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     val navItems = listOf(
-                                        Triple(0, Icons.Default.Videocam, "Live"),
-                                        Triple(1, Icons.Default.Security, "Security"),
-                                        Triple(2, Icons.Default.Notifications, "Detect"),
+                                        Triple(0, Icons.Default.GridView, "Live"),
+                                        Triple(2, Icons.Default.AutoAwesome, "Detect"),
+                                        Triple(1, Icons.Default.Security, "HA"),
                                         Triple(3, Icons.Default.Tune, "Setup"),
                                     )
                                     navItems.forEach { (idx, icon, label) ->
                                         val selected = tab == idx
-                                        val tint = if (selected) AccentCyan else TextMuted
+                                        val tint = if (selected) UniFiBlueSoft else TextMuted
                                         Column(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(14.dp))
-                                                .background(if (selected) AccentCyan.copy(alpha = 0.14f) else Color.Transparent)
+                                                .clip(RoundedCornerShape(15.dp))
+                                                .background(if (selected) AccentCyan.copy(alpha = 0.16f) else Color.Transparent)
                                                 .clickable { tab = idx }
-                                                .padding(horizontal = 16.dp, vertical = 5.dp),
+                                                .padding(horizontal = 18.dp, vertical = 5.dp),
                                         ) {
                                             if (idx == 2 && settings.pendingAlerts.isNotEmpty()) {
                                                 BadgedBox(
@@ -286,9 +276,24 @@ private fun FrigViewRoot(
                                 cameras = cameras,
                                 events = events,
                                 activeMotion = activeMotion,
+                                siteStats = siteStats,
+                                haState = haState,
+                                online = online,
                                 reconnectEpoch = reconnectEpoch,
                                 onSwitchSite = { vm.switchSite(it) },
+                                onToggleMode = {
+                                    val next = if (settings.securityMode == SecurityMode.DAY) SecurityMode.NIGHT else SecurityMode.DAY
+                                    vm.setSecurityMode(next)
+                                },
+                                onCycleGrid = {
+                                    val next = when (settings.gridColumns) { 1 -> 2; 2 -> 3; else -> 1 }
+                                    vm.setGridColumns(next)
+                                },
+                                onRefresh = { vm.refreshAllSites() },
                                 onOpenSettings = { tab = 3 },
+                                onOpenDetectTab = { tab = 2 },
+                                onToggleFloodlights = { vm.toggleFloodlights(it) },
+                                onToggleAlarms = { vm.toggleAlarms(it) },
                                 onToggleFavorite = { sId, cam -> vm.toggleFavoriteCamera(sId, cam) },
                                 onOpenScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
                                 onOpenFullScreen = { sId, cam -> vm.openFullScreen(sId, cam) },
@@ -354,13 +359,20 @@ private fun FrigViewRoot(
 
         if (toast != null && !isInPipMode) {
             Surface(
-                color = Color(0xE61E293B),
-                shape = MaterialTheme.shapes.medium,
+                color = Color(0xF0161B26),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 140.dp, start = 20.dp, end = 20.dp),
+                    .padding(bottom = 96.dp, start = 20.dp, end = 20.dp),
             ) {
-                Text(text = toast!!, color = TextBright, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
+                Text(
+                    text = toast!!,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                )
             }
         }
     }

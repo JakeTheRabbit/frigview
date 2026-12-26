@@ -1,7 +1,9 @@
-package io.frigview.app
+﻿package io.frigview.app
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -17,13 +19,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Zoom presets from 1-hour overview all the way down to 5-second frame-level scrubbing.
@@ -45,11 +51,11 @@ fun formatPreciseTime(epochMs: Long, showMillis: Boolean): String {
 private enum class DragTarget { NONE, PLAYHEAD, START_HANDLE, END_HANDLE }
 
 /**
- * Interactive zoomable precision timeline with:
+ * UniFi Protect-style Precision Waveform Timeline with:
  * - Pinch-to-zoom (1h -> 5s frame level)
- * - Direct touch-drag scrubbing of playhead
- * - Draggable green IN (Start) and amber OUT (Finish) handles that live-seek the video frame-by-frame!
- * - Recorded segments, event markers, and sub-second tick marks when zoomed in
+ * - Activity/audio waveform bars spiked on detections
+ * - Draggable green IN and amber OUT handles with crisp pill badges that live-seek frame-by-frame
+ * - Glowing white playhead needle
  */
 @Composable
 fun PrecisionScrubTimeline(
@@ -72,9 +78,11 @@ fun PrecisionScrubTimeline(
     val latestSelEnd by rememberUpdatedState(selectionEndMs)
 
     val showMillis = viewSpanMs <= 15_000L
+    var trackWidthPx by remember { mutableIntStateOf(1) }
+    val density = LocalDensity.current
 
     Column(modifier = modifier.fillMaxWidth()) {
-        // Time ruler labels (Left / Center / Right)
+        // Time ruler labels
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -90,14 +98,16 @@ fun PrecisionScrubTimeline(
             Text(formatPreciseTime(viewStartMs + viewSpanMs, showMillis), color = TextMuted, fontSize = 9.sp)
         }
 
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(3.dp))
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF151B26))
+                .height(60.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF131722))
+                .border(BorderStroke(1.dp, UniFiHairline), RoundedCornerShape(10.dp))
+                .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -109,11 +119,10 @@ fun PrecisionScrubTimeline(
                         fun xToMs(x: Float): Long {
                             val frac = (x / w).coerceIn(0f, 1f)
                             val raw = vStart + (frac * span).toLong()
-                            // Snap to ~33ms frame grid when zoomed to <= 15s
                             return if (latestViewSpan <= 15_000L) (raw / 33L) * 33L else raw
                         }
 
-                        val hitPx = 38f
+                        val hitPx = 44f
                         val startX = latestSelStart?.let(::msToX)
                         val endX = latestSelEnd?.let(::msToX)
 
@@ -161,9 +170,7 @@ fun PrecisionScrubTimeline(
                                         onDragEndHandleMs(ms)
                                         onScrubToMs(ms, true)
                                     }
-                                    DragTarget.PLAYHEAD -> {
-                                        onScrubToMs(ms, true)
-                                    }
+                                    DragTarget.PLAYHEAD -> onScrubToMs(ms, true)
                                     DragTarget.NONE -> Unit
                                 }
                                 change.consume()
@@ -182,10 +189,7 @@ fun PrecisionScrubTimeline(
                 val span = viewSpanMs.coerceAtLeast(1000L).toFloat()
                 fun xOf(ms: Long): Float = (((ms - viewStartMs).toFloat() / span).coerceIn(-0.05f, 1.05f)) * w
 
-                val trackTop = 10f
-                val trackH = h - 20f
-
-                // 1. Subtle ruler tick marks (frames/seconds/minutes depending on zoom)
+                // 1. Subtle ruler grid lines
                 val tickStepMs = when {
                     viewSpanMs <= 5_000L -> 500L
                     viewSpanMs <= 15_000L -> 1_000L
@@ -194,20 +198,14 @@ fun PrecisionScrubTimeline(
                     viewSpanMs <= 900_000L -> 60_000L
                     else -> 300_000L
                 }
-                val firstTick = ((viewStartMs / tickStepMs) + 1) * tickStepMs
-                var t = firstTick
+                var t = ((viewStartMs / tickStepMs) + 1) * tickStepMs
                 while (t < viewStartMs + viewSpanMs) {
                     val tx = xOf(t)
-                    drawLine(
-                        color = Color(0xFF283246),
-                        start = Offset(tx, 0f),
-                        end = Offset(tx, h),
-                        strokeWidth = 1f,
-                    )
+                    drawLine(Color(0x14FFFFFF), Offset(tx, 0f), Offset(tx, h), strokeWidth = 1f)
                     t += tickStepMs
                 }
 
-                // 2. Recorded segments + UniFi-style activity/audio waveform bars
+                // 2. Recorded segments backdrop
                 for (seg in segments) {
                     val sMs = seg.startTime * 1000L
                     val eMs = seg.endTime * 1000L
@@ -215,39 +213,36 @@ fun PrecisionScrubTimeline(
                     val x1 = xOf(sMs).coerceIn(0f, w)
                     val x2 = xOf(eMs).coerceIn(0f, w)
                     if (x2 > x1) {
-                        drawRect(
-                            color = Color(0xFF1F2735),
-                            topLeft = Offset(x1, trackTop),
-                            size = Size((x2 - x1).coerceAtLeast(2f), trackH),
-                        )
+                        drawRect(Color(0xFF1B2230), Offset(x1, 8f), Size((x2 - x1).coerceAtLeast(2f), h - 16f))
                     }
                 }
 
-                // Subtle audio/activity waveform bars across the timeline
-                val barCount = 42
-                val barGap = 2f
-                val barW = ((w - barGap * barCount) / barCount).coerceAtLeast(2f)
+                // 3. UniFi-style Audio/Activity Waveform Bars
+                val barCount = 46
+                val barGap = 2.5f
+                val barW = ((w - barGap * (barCount + 1)) / barCount).coerceAtLeast(2.5f)
+                val maxBarH = h - 16f
                 for (i in 0 until barCount) {
-                    val bx = i * (barW + barGap)
+                    val bx = barGap + i * (barW + barGap)
                     val bTime = viewStartMs + ((bx / w) * span).toLong()
                     val nearEvent = events.any { ev ->
                         val sMs = (ev.startTime * 1000.0).toLong()
                         val eMs = ((ev.endTime ?: (ev.startTime + 10.0)) * 1000.0).toLong()
                         bTime in (sMs - 1500L)..(eMs + 1500L)
                     }
-                    val hash = kotlin.math.abs(((bTime / 750L) * 2654435761L) % 100L).toFloat() / 100f
-                    val amp = if (nearEvent) 0.42f + hash * 0.52f else 0.14f + hash * 0.18f
-                    val bh = (trackH * amp).coerceAtLeast(4f)
-                    val barColor = if (nearEvent) Color(0xBB3898FF) else Color(0x4494A3B8)
+                    val hash = abs(((bTime / 650L) * 2654435761L) % 100L).toFloat() / 100f
+                    val amp = if (nearEvent) 0.45f + hash * 0.50f else 0.14f + hash * 0.22f
+                    val bh = (maxBarH * amp).coerceAtLeast(5f)
+                    val barColor = if (nearEvent) Color(0xCC3898FF) else Color(0x4794A3B8)
                     drawRoundRect(
                         color = barColor,
-                        topLeft = Offset(bx, h - 8f - bh),
+                        topLeft = Offset(bx, h - 7f - bh),
                         size = Size(barW, bh),
-                        cornerRadius = CornerRadius(2f, 2f),
+                        cornerRadius = CornerRadius(3f, 3f),
                     )
                 }
 
-                // 3. Event ticks
+                // 4. Event indicator dots along bottom edge
                 for (ev in events) {
                     val sMs = (ev.startTime * 1000.0).toLong()
                     val eMs = ((ev.endTime ?: (ev.startTime + 10.0)) * 1000.0).toLong()
@@ -257,64 +252,73 @@ fun PrecisionScrubTimeline(
                     val color = when {
                         ev.label == "person" -> AlarmRed
                         ev.label in setOf("car", "truck", "motorcycle") -> WarnAmber
-                        else -> AccentCyan
+                        else -> UniFiBlueSoft
                     }
-                    drawRect(
-                        color = color.copy(alpha = 0.85f),
-                        topLeft = Offset(x1, h - 6f),
-                        size = Size((x2 - x1).coerceAtLeast(4f), 4f),
-                    )
+                    drawRect(color, Offset(x1, h - 4f), Size((x2 - x1).coerceAtLeast(5f), 4f))
                 }
 
-                // 4. Selected [IN .. OUT] export range + draggable handles
+                // 5. Electric Blue selected [IN .. OUT] range
                 if (selectionStartMs != null && selectionEndMs != null) {
                     val lo = minOf(selectionStartMs, selectionEndMs)
                     val hi = maxOf(selectionStartMs, selectionEndMs)
                     val sx1 = xOf(lo).coerceIn(0f, w)
                     val sx2 = xOf(hi).coerceIn(0f, w)
                     if (hi >= viewStartMs && lo <= viewStartMs + viewSpanMs) {
-                        drawRect(
-                            color = AccentCyan.copy(alpha = 0.24f),
-                            topLeft = Offset(sx1, 0f),
-                            size = Size((sx2 - sx1).coerceAtLeast(4f), h),
-                        )
-                        drawRect(color = AccentCyan, topLeft = Offset(sx1, 0f), size = Size((sx2 - sx1).coerceAtLeast(4f), 2.5f))
-                        drawRect(color = AccentCyan, topLeft = Offset(sx1, h - 2.5f), size = Size((sx2 - sx1).coerceAtLeast(4f), 2.5f))
+                        drawRect(AccentCyan.copy(alpha = 0.22f), Offset(sx1, 0f), Size((sx2 - sx1).coerceAtLeast(4f), h))
+                        drawRect(AccentCyan, Offset(sx1, 0f), Size((sx2 - sx1).coerceAtLeast(4f), 2.5f))
+                        drawRect(AccentCyan, Offset(sx1, h - 2.5f), Size((sx2 - sx1).coerceAtLeast(4f), 2.5f))
                     }
                 }
 
-                // IN handle (Green grip pill on left)
+                // 6. Green IN & Amber OUT vertical handle lines
                 if (selectionStartMs != null && selectionStartMs in (viewStartMs - 1000L)..(viewStartMs + viewSpanMs + 1000L)) {
-                    val sx = xOf(selectionStartMs).coerceIn(6f, w - 6f)
-                    drawLine(LiveGreen, Offset(sx, 0f), Offset(sx, h), strokeWidth = 4f)
-                    drawRoundRect(
-                        color = LiveGreen,
-                        topLeft = Offset(sx - 8f, 2f),
-                        size = Size(16f, 16f),
-                        cornerRadius = CornerRadius(4f, 4f),
-                    )
+                    val sx = xOf(selectionStartMs).coerceIn(4f, w - 4f)
+                    drawLine(LiveGreen, Offset(sx, 0f), Offset(sx, h), strokeWidth = 3.5f)
                 }
-
-                // OUT handle (Amber grip pill on bottom)
                 if (selectionEndMs != null && selectionEndMs in (viewStartMs - 1000L)..(viewStartMs + viewSpanMs + 1000L)) {
-                    val ex = xOf(selectionEndMs).coerceIn(6f, w - 6f)
-                    drawLine(WarnAmber, Offset(ex, 0f), Offset(ex, h), strokeWidth = 4f)
-                    drawRoundRect(
-                        color = WarnAmber,
-                        topLeft = Offset(ex - 8f, h - 18f),
-                        size = Size(16f, 16f),
-                        cornerRadius = CornerRadius(4f, 4f),
-                    )
+                    val ex = xOf(selectionEndMs).coerceIn(4f, w - 4f)
+                    drawLine(WarnAmber, Offset(ex, 0f), Offset(ex, h), strokeWidth = 3.5f)
                 }
 
-                // 5. White playhead needle
-                val px = xOf(currentEpochMs).coerceIn(1.5f, w - 1.5f)
-                drawRect(
-                    color = Color.White,
-                    topLeft = Offset(px - 1.5f, 0f),
-                    size = Size(3f, h),
-                )
+                // 7. Crisp glowing white playhead needle
+                val px = xOf(currentEpochMs).coerceIn(2f, w - 2f)
+                drawRect(Color(0x44FFFFFF), Offset(px - 3.5f, 0f), Size(7f, h))
+                drawRect(Color.White, Offset(px - 1.25f, 0f), Size(2.5f, h))
+            }
+
+            // Crisp floating "IN" badge on green start handle
+            if (selectionStartMs != null && selectionStartMs in viewStartMs..(viewStartMs + viewSpanMs)) {
+                val frac = ((selectionStartMs - viewStartMs).toFloat() / viewSpanMs.coerceAtLeast(1000L).toFloat()).coerceIn(0f, 1f)
+                val badgeHalfPx = with(density) { 12.dp.roundToPx() }
+                val xPx = (frac * trackWidthPx).roundToInt().coerceIn(badgeHalfPx, (trackWidthPx - badgeHalfPx).coerceAtLeast(badgeHalfPx)) - badgeHalfPx
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(xPx, 3) }
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(LiveGreen)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("IN", color = Color(0xFF04210E), fontWeight = FontWeight.ExtraBold, fontSize = 8.sp)
+                }
+            }
+
+            // Crisp floating "OUT" badge on amber finish handle
+            if (selectionEndMs != null && selectionEndMs in viewStartMs..(viewStartMs + viewSpanMs)) {
+                val frac = ((selectionEndMs - viewStartMs).toFloat() / viewSpanMs.coerceAtLeast(1000L).toFloat()).coerceIn(0f, 1f)
+                val badgeHalfPx = with(density) { 15.dp.roundToPx() }
+                val xPx = (frac * trackWidthPx).roundToInt().coerceIn(badgeHalfPx, (trackWidthPx - badgeHalfPx).coerceAtLeast(badgeHalfPx)) - badgeHalfPx
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .offset { IntOffset(xPx, -3) }
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(WarnAmber)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("OUT", color = Color(0xFF261603), fontWeight = FontWeight.ExtraBold, fontSize = 8.sp)
+                }
             }
         }
     }
 }
+
