@@ -691,7 +691,7 @@ fun CameraLiveCard(
         Box(Modifier.fillMaxSize()) {
             LiveCameraPlayer(
                 site = site,
-                streamName = if (isHero) camera.mainStream else camera.subStream,
+                streamName = camera.subStream,
                 modifier = Modifier.fillMaxSize(),
                 fillCrop = true,
                 reconnectEpoch = reconnectEpoch,
@@ -715,7 +715,7 @@ fun CameraLiveCard(
                         .background(if (hasPerson) AlarmRed else if (isMoving) WarnAmber else LiveGreen)
                 )
                 Text(
-                    text = if (isHero) "${camera.label} Â· HD" else camera.label,
+                    text = camera.label,
                     color = Color.White,
                     fontSize = if (isHero) 11.sp else 10.sp,
                     fontWeight = FontWeight.SemiBold,

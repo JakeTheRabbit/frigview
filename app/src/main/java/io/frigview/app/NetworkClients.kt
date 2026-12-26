@@ -38,16 +38,36 @@ object NetworkClients {
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
+    private val authInterceptor = Interceptor { chain ->
+        val orig = chain.request()
+        if (orig.header("Authorization") != null) {
+            chain.proceed(orig)
+        } else {
+            val token = cookieStore[orig.url.host]?.get("frigate_token")?.value
+            if (!token.isNullOrBlank()) {
+                chain.proceed(orig.newBuilder().header("Authorization", "Bearer $token").build())
+            } else {
+                chain.proceed(orig)
+            }
+        }
+    }
+
     val okHttp: OkHttpClient by lazy {
         val ssl = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())
         }
+        val disp = Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 48
+        }
         OkHttpClient.Builder()
+            .dispatcher(disp)
             .sslSocketFactory(ssl.socketFactory, trustAllManager)
             .hostnameVerifier { _, _ -> true }
             .cookieJar(cookieJar)
+            .addInterceptor(authInterceptor)
             .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .writeTimeout(5, TimeUnit.SECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
             .build()
@@ -57,10 +77,16 @@ object NetworkClients {
         val ssl = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())
         }
+        val disp = Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 48
+        }
         OkHttpClient.Builder()
+            .dispatcher(disp)
             .sslSocketFactory(ssl.socketFactory, trustAllManager)
             .hostnameVerifier { _, _ -> true }
             .cookieJar(cookieJar)
+            .addInterceptor(authInterceptor)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(15, TimeUnit.SECONDS)

@@ -27,9 +27,11 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -147,12 +149,21 @@ fun LiveCameraPlayer(
     var hasFirstFrame by remember(site.id, streamName, reconnectEpoch) { mutableStateOf(false) }
     var retryNonce by remember(site.id, streamName, reconnectEpoch) { mutableIntStateOf(0) }
 
+    val trackSelector = remember(site.id, streamName, reconnectEpoch, retryNonce) {
+        DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, mute)
+                .build()
+        }
+    }
+
     val exoPlayer = remember(site.id, site.baseUrl, site.rtspBaseUrl, streamName, reconnectEpoch, retryNonce) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(300, 1200, 100, 250)
             .build()
 
         ExoPlayer.Builder(context)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .build()
             .apply {
@@ -177,7 +188,12 @@ fun LiveCameraPlayer(
             }
     }
 
-    LaunchedEffect(mute, exoPlayer) { exoPlayer.volume = if (mute) 0f else 1f }
+    LaunchedEffect(mute, exoPlayer, trackSelector) {
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, mute)
+            .build()
+        exoPlayer.volume = if (mute) 0f else 1f
+    }
 
     var pendingRetry by remember(exoPlayer) { mutableStateOf(false) }
     LaunchedEffect(pendingRetry) {
@@ -236,6 +252,7 @@ fun buildVodPlayer(
     windowStartSec: Long,
     windowEndSec: Long,
     seekOffsetMs: Long,
+    muteAudio: Boolean = true,
 ): ExoPlayer {
     val vodUrl = FrigateApi.vodHlsUrl(site, camera, windowStartSec, windowEndSec)
     val httpFactory = OkHttpDataSource.Factory(NetworkClients.okHttp)
@@ -243,10 +260,67 @@ fun buildVodPlayer(
         .setAllowChunklessPreparation(true)
         .createMediaSource(MediaItem.fromUri(vodUrl))
 
-    return ExoPlayer.Builder(context).build().apply {
-        setMediaSource(hlsSource)
-        if (seekOffsetMs > 0) seekTo(seekOffsetMs)
-        playWhenReady = true
-        prepare()
+    val trackSelector = DefaultTrackSelector(context).apply {
+        parameters = buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, muteAudio)
+            .build()
     }
+
+    val loadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(1500, 8000, 250, 500)
+        .build()
+
+    return ExoPlayer.Builder(context)
+        .setTrackSelector(trackSelector)
+        .setLoadControl(loadControl)
+        .build()
+        .apply {
+            setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            volume = if (muteAudio) 0f else 1f
+            setMediaSource(hlsSource)
+            if (seekOffsetMs > 0) seekTo(seekOffsetMs)
+            playWhenReady = true
+            prepare()
+        }
+}
+
+fun epochMsToVodMs(
+    epochMs: Long,
+    windowStartSec: Long,
+    segments: List<RecordingSegment>,
+    vodDurationMs: Long,
+): Long {
+    if (segments.isEmpty()) {
+        val raw = (epochMs - windowStartSec * 1000L).coerceAtLeast(0L)
+        return if (vodDurationMs > 0L) raw.coerceAtMost(vodDurationMs) else raw
+    }
+    val sorted = segments.sortedBy { it.startTime }
+    var accMs = 0L
+    for (seg in sorted) {
+        val sMs = seg.startTime * 1000L
+        val eMs = seg.endTime * 1000L
+        val segDur = (eMs - sMs).coerceAtLeast(0L)
+        if (epochMs <= sMs) return accMs
+        if (epochMs <= eMs) return accMs + (epochMs - sMs)
+        accMs += segDur
+    }
+    return if (vodDurationMs > 0L) accMs.coerceAtMost(vodDurationMs) else accMs
+}
+
+fun vodMsToEpochMs(
+    vodMs: Long,
+    windowStartSec: Long,
+    segments: List<RecordingSegment>,
+): Long {
+    if (segments.isEmpty()) return windowStartSec * 1000L + vodMs.coerceAtLeast(0L)
+    val sorted = segments.sortedBy { it.startTime }
+    var remaining = vodMs.coerceAtLeast(0L)
+    for (seg in sorted) {
+        val sMs = seg.startTime * 1000L
+        val eMs = seg.endTime * 1000L
+        val segDur = (eMs - sMs).coerceAtLeast(0L)
+        if (remaining <= segDur) return sMs + remaining
+        remaining -= segDur
+    }
+    return sorted.last().endTime * 1000L
 }
