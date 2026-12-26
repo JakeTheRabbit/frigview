@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -54,14 +55,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-val BgDark = Color(0xFF0A0C10)
-val PanelDark = Color(0xFF131720)
-val CardDark = Color(0xFF1A202C)
-val AccentCyan = Color(0xFF38BDF8)
-val LiveGreen = Color(0xFF4ADE80)
-val WarnAmber = Color(0xFFFBBF24)
+val BgDark = Color(0xFF090B0E)
+val PanelDark = Color(0xFF0F131A)
+val CardDark = Color(0xFF141822)
+val AccentCyan = Color(0xFF006FFF)
+val UniFiBlueSoft = Color(0xFF3898FF)
+val UniFiHairline = Color(0x18FFFFFF)
+val UniFiGlass = Color(0xB80C0F14)
+val LiveGreen = Color(0xFF22C55E)
+val WarnAmber = Color(0xFFF59E0B)
 val AlarmRed = Color(0xFFEF4444)
-val TextBright = Color(0xFFE8F1FA)
+val TextBright = Color(0xFFF1F5F9)
 val TextMuted = Color(0xFF94A3B8)
 
 fun formatClock(epochSec: Long): String =
@@ -373,23 +377,55 @@ private fun LiveWallPage(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(gridColumns),
-                contentPadding = PaddingValues(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
-                items(filtered, key = { "${site.id}:${it.id}" }) { cam ->
-                    val favKey = "${site.id}:${cam.id}"
-                    CameraLiveCard(
-                        site = site,
-                        camera = cam,
-                        activeLabels = motion[cam.id].orEmpty(),
-                        reconnectEpoch = reconnectEpoch,
-                        isFavorite = favKey in settings.favoriteCameras,
-                        onToggleFavorite = { onToggleFavorite(site.id, cam.id) },
-                        onClick = { onOpenScrub(site.id, cam.id, System.currentTimeMillis() / 1000L - 45) },
-                        onDoubleClick = { onOpenFullScreen(site.id, cam.id) },
-                    )
+                // UniFi Protect-style Hero Active Camera spanning full width at top
+                if (gridColumns > 1 && filtered.size >= 3) {
+                    val hero = filtered.first()
+                    val heroFavKey = "${site.id}:${hero.id}"
+                    item(key = "hero:${site.id}:${hero.id}", span = { GridItemSpan(gridColumns) }) {
+                        CameraLiveCard(
+                            site = site,
+                            camera = hero,
+                            activeLabels = motion[hero.id].orEmpty(),
+                            reconnectEpoch = reconnectEpoch,
+                            isFavorite = heroFavKey in settings.favoriteCameras,
+                            isHero = true,
+                            onToggleFavorite = { onToggleFavorite(site.id, hero.id) },
+                            onClick = { onOpenScrub(site.id, hero.id, System.currentTimeMillis() / 1000L - 45) },
+                            onDoubleClick = { onOpenFullScreen(site.id, hero.id) },
+                        )
+                    }
+                    items(filtered.drop(1), key = { "${site.id}:${it.id}" }) { cam ->
+                        val favKey = "${site.id}:${cam.id}"
+                        CameraLiveCard(
+                            site = site,
+                            camera = cam,
+                            activeLabels = motion[cam.id].orEmpty(),
+                            reconnectEpoch = reconnectEpoch,
+                            isFavorite = favKey in settings.favoriteCameras,
+                            onToggleFavorite = { onToggleFavorite(site.id, cam.id) },
+                            onClick = { onOpenScrub(site.id, cam.id, System.currentTimeMillis() / 1000L - 45) },
+                            onDoubleClick = { onOpenFullScreen(site.id, cam.id) },
+                        )
+                    }
+                } else {
+                    items(filtered, key = { "${site.id}:${it.id}" }) { cam ->
+                        val favKey = "${site.id}:${cam.id}"
+                        CameraLiveCard(
+                            site = site,
+                            camera = cam,
+                            activeLabels = motion[cam.id].orEmpty(),
+                            reconnectEpoch = reconnectEpoch,
+                            isFavorite = favKey in settings.favoriteCameras,
+                            onToggleFavorite = { onToggleFavorite(site.id, cam.id) },
+                            onClick = { onOpenScrub(site.id, cam.id, System.currentTimeMillis() / 1000L - 45) },
+                            onDoubleClick = { onOpenFullScreen(site.id, cam.id) },
+                        )
+                    }
                 }
             }
         }
@@ -477,80 +513,107 @@ fun CameraLiveCard(
     onDoubleClick: () -> Unit,
     modifier: Modifier = Modifier,
     isFavorite: Boolean = false,
+    isHero: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
 ) {
     val isMoving = activeLabels.isNotEmpty()
     val hasPerson = "person" in activeLabels
     val borderColor = when {
         hasPerson -> AlarmRed
-        isMoving -> WarnAmber
-        else -> Color(0xFF263042)
+        isMoving -> AccentCyan
+        else -> UniFiHairline
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = CardDark),
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(if (isMoving) 2.dp else 1.dp, borderColor),
+        colors = CardDefaults.cardColors(containerColor = Color.Black),
+        shape = RoundedCornerShape(if (isHero) 14.dp else 10.dp),
+        border = BorderStroke(if (isMoving) 1.5.dp else 1.dp, borderColor),
         modifier = modifier
             .fillMaxWidth()
-            .aspectRatio(16f / 10.5f)
+            .aspectRatio(if (isHero) 16f / 9f else 16f / 10f)
             .combinedClickable(onClick = onClick, onDoubleClick = onDoubleClick),
     ) {
-        Column(Modifier.fillMaxSize()) {
+        // Zero-chrome edge-to-edge video with floating UniFi frosted-glass pills
+        Box(Modifier.fillMaxSize()) {
+            LiveCameraPlayer(
+                site = site,
+                streamName = if (isHero) camera.mainStream else camera.subStream,
+                modifier = Modifier.fillMaxSize(),
+                fillCrop = true,
+                reconnectEpoch = reconnectEpoch,
+            )
+
+            // Subtle floating label pill (bottom-left on grid tiles, top-left on hero)
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(PanelDark)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .align(if (isHero) Alignment.TopStart else Alignment.BottomStart)
+                    .padding(if (isHero) 8.dp else 5.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(UniFiGlass)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Box(
                     Modifier
-                        .size(7.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
                         .background(if (hasPerson) AlarmRed else if (isMoving) WarnAmber else LiveGreen)
                 )
                 Text(
-                    text = camera.label,
-                    color = TextBright,
-                    fontSize = 12.sp,
+                    text = if (isHero) "${camera.label} · HD" else camera.label,
+                    color = Color.White,
+                    fontSize = if (isHero) 11.sp else 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
-                if (isMoving) {
+            }
+
+            // Active status badge or Favorite/Fullscreen floating controls
+            if (isMoving) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(if (isHero) 8.dp else 5.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (hasPerson) AlarmRed else AccentCyan)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
                     Text(
                         text = activeLabels.joinToString(" ").uppercase(),
-                        color = if (hasPerson) AlarmRed else WarnAmber,
+                        color = Color.White,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
                     )
-                } else {
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(if (isHero) 8.dp else 5.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(UniFiGlass)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     if (onToggleFavorite != null) {
                         Icon(
                             imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
                             contentDescription = "Favorite",
-                            tint = if (isFavorite) WarnAmber else TextMuted,
-                            modifier = Modifier.size(15.dp).clickable { onToggleFavorite() },
+                            tint = if (isFavorite) WarnAmber else Color(0xCCFFFFFF),
+                            modifier = Modifier.size(13.dp).clickable { onToggleFavorite() },
                         )
                     }
                     Icon(
                         imageVector = Icons.Default.Fullscreen,
                         contentDescription = "Fullscreen",
-                        tint = AccentCyan,
-                        modifier = Modifier.size(16.dp).clickable { onDoubleClick() },
+                        tint = UniFiBlueSoft,
+                        modifier = Modifier.size(14.dp).clickable { onDoubleClick() },
                     )
                 }
             }
-            LiveCameraPlayer(
-                site = site,
-                streamName = camera.subStream,
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                fillCrop = true,
-                reconnectEpoch = reconnectEpoch,
-            )
         }
     }
 }

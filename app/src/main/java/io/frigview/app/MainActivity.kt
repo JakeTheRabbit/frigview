@@ -11,16 +11,22 @@ import android.util.Rational
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -196,7 +202,12 @@ private fun FrigViewRoot(
                     containerColor = BgDark,
                     topBar = { OfflineStatusBanner(settings = settings, online = online) },
                     bottomBar = {
-                        Column(modifier = Modifier.background(PanelDark)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(BgDark)
+                                .navigationBarsPadding(),
+                        ) {
                             BottomThumbControlBar(
                                 settings = settings,
                                 online = online,
@@ -211,41 +222,59 @@ private fun FrigViewRoot(
                                 },
                                 onRefresh = { vm.refreshAllSites() },
                             )
-                            NavigationBar(containerColor = PanelDark) {
-                                NavigationBarItem(
-                                    selected = tab == 0,
-                                    onClick = { tab = 0 },
-                                    icon = { Icon(Icons.Default.Videocam, contentDescription = null) },
-                                    label = { Text("Live") },
-                                )
-                                NavigationBarItem(
-                                    selected = tab == 1,
-                                    onClick = { tab = 1 },
-                                    icon = { Icon(Icons.Default.Security, contentDescription = null) },
-                                    label = { Text("Security") },
-                                )
-                                NavigationBarItem(
-                                    selected = tab == 2,
-                                    onClick = { tab = 2 },
-                                    icon = {
-                                        BadgedBox(
-                                            badge = {
-                                                if (settings.pendingAlerts.isNotEmpty()) {
-                                                    Badge(containerColor = AlarmRed, contentColor = Color.White) {
-                                                        Text("${settings.pendingAlerts.size}")
+                            // Floating UniFi-style Glass Navigation Pill
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(22.dp),
+                                color = Color(0xE6141822),
+                                border = BorderStroke(1.dp, UniFiHairline),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceAround,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val navItems = listOf(
+                                        Triple(0, Icons.Default.Videocam, "Live"),
+                                        Triple(1, Icons.Default.Security, "Security"),
+                                        Triple(2, Icons.Default.Notifications, "Detect"),
+                                        Triple(3, Icons.Default.Tune, "Setup"),
+                                    )
+                                    navItems.forEach { (idx, icon, label) ->
+                                        val selected = tab == idx
+                                        val tint = if (selected) AccentCyan else TextMuted
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(if (selected) AccentCyan.copy(alpha = 0.14f) else Color.Transparent)
+                                                .clickable { tab = idx }
+                                                .padding(horizontal = 16.dp, vertical = 5.dp),
+                                        ) {
+                                            if (idx == 2 && settings.pendingAlerts.isNotEmpty()) {
+                                                BadgedBox(
+                                                    badge = {
+                                                        Badge(containerColor = AlarmRed, contentColor = Color.White) {
+                                                            Text("${settings.pendingAlerts.size}")
+                                                        }
                                                     }
-                                                }
+                                                ) { Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp)) }
+                                            } else {
+                                                Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
                                             }
-                                        ) { Icon(Icons.Default.Notifications, contentDescription = null) }
-                                    },
-                                    label = { Text("Alerts") },
-                                )
-                                NavigationBarItem(
-                                    selected = tab == 3,
-                                    onClick = { tab = 3 },
-                                    icon = { Icon(Icons.Default.Tune, contentDescription = null) },
-                                    label = { Text("Settings") },
-                                )
+                                            Text(
+                                                text = label,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = tint,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     },

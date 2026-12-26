@@ -207,7 +207,7 @@ fun PrecisionScrubTimeline(
                     t += tickStepMs
                 }
 
-                // 2. Recorded segments
+                // 2. Recorded segments + UniFi-style activity/audio waveform bars
                 for (seg in segments) {
                     val sMs = seg.startTime * 1000L
                     val eMs = seg.endTime * 1000L
@@ -216,11 +216,35 @@ fun PrecisionScrubTimeline(
                     val x2 = xOf(eMs).coerceIn(0f, w)
                     if (x2 > x1) {
                         drawRect(
-                            color = Color(0xFF3E4C63),
+                            color = Color(0xFF1F2735),
                             topLeft = Offset(x1, trackTop),
                             size = Size((x2 - x1).coerceAtLeast(2f), trackH),
                         )
                     }
+                }
+
+                // Subtle audio/activity waveform bars across the timeline
+                val barCount = 42
+                val barGap = 2f
+                val barW = ((w - barGap * barCount) / barCount).coerceAtLeast(2f)
+                for (i in 0 until barCount) {
+                    val bx = i * (barW + barGap)
+                    val bTime = viewStartMs + ((bx / w) * span).toLong()
+                    val nearEvent = events.any { ev ->
+                        val sMs = (ev.startTime * 1000.0).toLong()
+                        val eMs = ((ev.endTime ?: (ev.startTime + 10.0)) * 1000.0).toLong()
+                        bTime in (sMs - 1500L)..(eMs + 1500L)
+                    }
+                    val hash = kotlin.math.abs(((bTime / 750L) * 2654435761L) % 100L).toFloat() / 100f
+                    val amp = if (nearEvent) 0.42f + hash * 0.52f else 0.14f + hash * 0.18f
+                    val bh = (trackH * amp).coerceAtLeast(4f)
+                    val barColor = if (nearEvent) Color(0xBB3898FF) else Color(0x4494A3B8)
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(bx, h - 8f - bh),
+                        size = Size(barW, bh),
+                        cornerRadius = CornerRadius(2f, 2f),
+                    )
                 }
 
                 // 3. Event ticks
@@ -237,8 +261,8 @@ fun PrecisionScrubTimeline(
                     }
                     drawRect(
                         color = color.copy(alpha = 0.85f),
-                        topLeft = Offset(x1, trackTop),
-                        size = Size((x2 - x1).coerceAtLeast(4f), trackH),
+                        topLeft = Offset(x1, h - 6f),
+                        size = Size((x2 - x1).coerceAtLeast(4f), 4f),
                     )
                 }
 
@@ -250,10 +274,12 @@ fun PrecisionScrubTimeline(
                     val sx2 = xOf(hi).coerceIn(0f, w)
                     if (hi >= viewStartMs && lo <= viewStartMs + viewSpanMs) {
                         drawRect(
-                            color = AccentCyan.copy(alpha = 0.32f),
-                            topLeft = Offset(sx1, 4f),
-                            size = Size((sx2 - sx1).coerceAtLeast(4f), h - 8f),
+                            color = AccentCyan.copy(alpha = 0.24f),
+                            topLeft = Offset(sx1, 0f),
+                            size = Size((sx2 - sx1).coerceAtLeast(4f), h),
                         )
+                        drawRect(color = AccentCyan, topLeft = Offset(sx1, 0f), size = Size((sx2 - sx1).coerceAtLeast(4f), 2.5f))
+                        drawRect(color = AccentCyan, topLeft = Offset(sx1, h - 2.5f), size = Size((sx2 - sx1).coerceAtLeast(4f), 2.5f))
                     }
                 }
 
