@@ -148,8 +148,8 @@ fun MarkKnownEntityDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF161B26),
-        shape = RoundedCornerShape(18.dp),
+        containerColor = PanelDark,
+        shape = RoundedCornerShape(12.dp),
         title = {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(text = title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -218,10 +218,10 @@ fun MarkKnownEntityDialog(
                     val cleanLabel = label.trim().ifBlank { if (isPerson) "Known Person" else "Known Vehicle" }
                     onConfirm(cleanLabel, plate.trim().takeIf { it.isNotBlank() }, notifyNextTime)
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
-                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
+                shape = RoundedCornerShape(8.dp),
             ) {
-                Text("Save Known", fontWeight = FontWeight.Bold)
+                Text("Save Known", fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {

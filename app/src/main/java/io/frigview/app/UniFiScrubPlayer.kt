@@ -97,7 +97,7 @@ fun SplitScrubOverlay(
     var windowStart by remember(target) { mutableStateOf(initWindow.first) }
     var windowEnd by remember(target) { mutableStateOf(initWindow.second) }
 
-    // Default to Simultaneous SPLIT (Scrub TOP + Live BOTTOM)
+    // Default to Simultaneous SPLIT (Scrub TOP + Live BOTTOM) as requested!
     var splitMode by remember { mutableStateOf(true) }
     var multiCamSync by remember { mutableStateOf(false) }
     var showDateTimePicker by remember { mutableStateOf(false) }
@@ -107,6 +107,7 @@ fun SplitScrubOverlay(
     var windowEvents by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf<List<FrigateEvent>>(emptyList()) }
     var segmentsLoaded by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf(false) }
 
+    // Single source of truth for wall-clock playhead time (epoch ms)
     var currentEpochMs by remember(target) {
         mutableStateOf(target.centerEpochSec.coerceIn(initWindow.first, initWindow.second) * 1000L)
     }
@@ -124,6 +125,7 @@ fun SplitScrubOverlay(
     var exportEndMs by remember(target.camera) { mutableStateOf<Long?>(null) }
     var exportIncludeAudio by remember { mutableStateOf(true) }
 
+    // Fetch segments + events & ensure Frigate auth cookie/token is fresh before/during VOD playback
     LaunchedEffect(site.id, target.camera, windowStart, windowEnd) {
         segmentsLoaded = false
         FrigateApi.ensureLogin(site)
@@ -137,6 +139,7 @@ fun SplitScrubOverlay(
         buildVodPlayer(context, site, target.camera, windowStart, windowEnd, initialVodSeekMs, muteAudio = vodMuted)
     }
 
+    // Re-seek accurately once segments arrive so gap-compressed Frigate HLS lands on exact wall clock!
     LaunchedEffect(segmentsLoaded, vodPlayer) {
         if (segmentsLoaded && segments.isNotEmpty() && !dragging) {
             val mapped = epochMsToVodMs(currentEpochMs, windowStart, segments, vodPlayer.duration)
@@ -144,6 +147,7 @@ fun SplitScrubOverlay(
         }
     }
 
+    // Monitor buffering & playback errors cleanly
     DisposableEffect(vodPlayer) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -163,6 +167,7 @@ fun SplitScrubOverlay(
         }
     }
 
+    // Optional Multi-Cam Sync players
     val syncCameras = remember(cameras, target.camera, multiCamSync) {
         if (!multiCamSync) emptyList()
         else {
@@ -177,6 +182,7 @@ fun SplitScrubOverlay(
     }
     DisposableEffect(extraSyncPlayers) { onDispose { extraSyncPlayers.forEach { it.second.release() } } }
 
+    // Two-way audio session
     var talking by remember(target.camera) { mutableStateOf(false) }
     val talkSession = remember(site.id, target.camera) { TwoWayTalkSession() }
     val activeCamInfo = cameras.firstOrNull { it.id == target.camera }
@@ -192,6 +198,7 @@ fun SplitScrubOverlay(
     }
     DisposableEffect(talkSession) { onDispose { talkSession.stop() } }
 
+    // Poll playhead position when NOT dragging (converts VOD pos -> exact wall-clock epochMs)
     LaunchedEffect(vodPlayer, segments) {
         while (true) {
             if (!dragging && vodPlayer.playbackState == Player.STATE_READY) {
@@ -204,12 +211,19 @@ fun SplitScrubOverlay(
         }
     }
 
+    /**
+     * Jumps cleanly to any wall-clock `epochMs`.
+     * - If outside [windowStart, windowEnd], seamlessly shifts the 1-hour window so backwards tracking NEVER hits a wall!
+     * - While dragging, throttles actual ExoPlayer seeks to every 180ms with CLOSEST_SYNC for butter-smooth preview.
+     * - On release or button tap, uses EXACT seek.
+     */
     fun jumpToEpochMs(epochMs: Long, isDrag: Boolean) {
         val nowMs = System.currentTimeMillis()
         val clampedEpochMs = epochMs.coerceAtMost(nowMs - 3000L).coerceAtLeast(0L)
         currentEpochMs = clampedEpochMs
         val epochSec = clampedEpochMs / 1000L
 
+        // Seamlessly shift the 1-hour window if user tracked past left or right boundary!
         if (!isDrag && (epochSec < windowStart + 2L || epochSec > windowEnd - 2L)) {
             val (ns, ne) = computeWindowForEpoch(epochSec, windowDurationSec)
             windowStart = ns
@@ -271,7 +285,7 @@ fun SplitScrubOverlay(
     }
 
     val scrubControls: @Composable ColumnScope.() -> Unit = {
-        // 0. Bottom-Thumb Navigation & View Mode Row (Back | Split | Sync 4x | Full | PiP — zero buttons at top!)
+        // 0. shadcn Bottom-Thumb Navigation & View Mode Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -279,16 +293,16 @@ fun SplitScrubOverlay(
         ) {
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xFF171C26))
-                    .border(1.dp, UniFiHairline, RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(CardDark)
+                    .border(1.dp, UniFiHairline, RoundedCornerShape(7.dp))
                     .clickable { onClose() }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(14.dp))
-                Text("Back", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextBright, modifier = Modifier.size(14.dp))
+                Text("Back", color = TextBright, fontWeight = FontWeight.Medium, fontSize = 11.5.sp)
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -299,6 +313,7 @@ fun SplitScrubOverlay(
             }
         }
 
+        // 1. Timeline Zoom + Frame Step + Audio Export Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -307,57 +322,57 @@ fun SplitScrubOverlay(
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Surface(
                     color = CardDark,
-                    shape = RoundedCornerShape(7.dp),
+                    shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, UniFiHairline),
                     modifier = Modifier.clickable {
                         if (zoomIndex > 0) { zoomCenterEpochMs = currentEpochMs; zoomIndex-- }
                     },
-                ) { Text(" − ", color = TextBright, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)) }
+                ) { Text(" − ", color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)) }
 
                 Surface(
                     color = AccentCyan,
-                    shape = RoundedCornerShape(7.dp),
+                    shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.clickable {
                         zoomCenterEpochMs = currentEpochMs
                         zoomIndex = (zoomIndex + 1) % SCRUB_ZOOM_SPANS_MS.size
                     },
-                ) { Text(zoomLabel, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }
+                ) { Text(zoomLabel, color = PrimaryFg, fontWeight = FontWeight.SemiBold, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }
 
                 Surface(
                     color = CardDark,
-                    shape = RoundedCornerShape(7.dp),
+                    shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, UniFiHairline),
                     modifier = Modifier.clickable {
                         if (zoomIndex < SCRUB_ZOOM_SPANS_MS.lastIndex) { zoomCenterEpochMs = currentEpochMs; zoomIndex++ }
                     },
-                ) { Text(" + ", color = TextBright, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)) }
+                ) { Text(" + ", color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)) }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Surface(
                     color = CardDark,
-                    shape = RoundedCornerShape(7.dp),
+                    shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, UniFiHairline),
                     modifier = Modifier.clickable { setAllPlaying(false); jumpToEpochMs(currentEpochMs - 100L, false) },
-                ) { Text("‹ 1f", color = UniFiBlueSoft, fontWeight = FontWeight.Bold, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) }
+                ) { Text("‹ 1f", color = TextBright, fontWeight = FontWeight.Medium, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) }
 
                 Surface(
                     color = CardDark,
-                    shape = RoundedCornerShape(7.dp),
+                    shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, UniFiHairline),
                     modifier = Modifier.clickable { setAllPlaying(false); jumpToEpochMs(currentEpochMs + 100L, false) },
-                ) { Text("1f ›", color = UniFiBlueSoft, fontWeight = FontWeight.Bold, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) }
+                ) { Text("1f ›", color = TextBright, fontWeight = FontWeight.Medium, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) }
 
                 Surface(
-                    color = if (exportIncludeAudio) CardDark else AlarmRed.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(7.dp),
-                    border = BorderStroke(1.dp, if (exportIncludeAudio) UniFiHairline else AlarmRed.copy(alpha = 0.45f)),
+                    color = if (exportIncludeAudio) CardDark else DestructiveBg,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, if (exportIncludeAudio) UniFiHairline else AlarmRed.copy(alpha = 0.55f)),
                     modifier = Modifier.clickable { exportIncludeAudio = !exportIncludeAudio },
                 ) {
                     Text(
                         text = if (exportIncludeAudio) "Audio ON" else "No Audio",
-                        color = if (exportIncludeAudio) TextBright else WarnAmber,
-                        fontWeight = FontWeight.SemiBold,
+                        color = if (exportIncludeAudio) TextBright else Color.White,
+                        fontWeight = FontWeight.Medium,
                         fontSize = 10.sp,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                     )
@@ -365,6 +380,7 @@ fun SplitScrubOverlay(
             }
         }
 
+        // 2. UniFi Precision Waveform Timeline + Draggable IN/OUT Handles
         PrecisionScrubTimeline(
             viewStartMs = viewStartMs,
             viewSpanMs = viewSpanMs,
@@ -393,20 +409,21 @@ fun SplitScrubOverlay(
             },
         )
 
+        // 3. Effortless Backwards Tracking Transport Row: -15m | -1m | -10s | [▶/❚❚] | +10s | +1m | Speed
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             UniFiCtrlBtn("-15m", Modifier.weight(1f)) { jumpToEpochMs(currentEpochMs - 900_000L, false) }
             UniFiCtrlBtn("-1m", Modifier.weight(0.9f)) { jumpToEpochMs(currentEpochMs - 60_000L, false) }
             UniFiCtrlBtn("-10s", Modifier.weight(0.95f)) { jumpToEpochMs(currentEpochMs - 10_000L, false) }
             Surface(
                 color = AccentCyan,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(7.dp),
                 modifier = Modifier.weight(1.15f).height(34.dp).clickable { setAllPlaying(!isPlaying) },
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                         contentDescription = "Play/Pause",
-                        tint = Color.White,
+                        tint = PrimaryFg,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -419,10 +436,11 @@ fun SplitScrubOverlay(
             }
         }
 
+        // 4. shadcn Start Here / Finish Here / Jump Date-Time Row
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
             Surface(
-                color = LiveGreen.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(10.dp),
+                color = CardDark,
+                shape = RoundedCornerShape(7.dp),
                 border = BorderStroke(1.dp, LiveGreen.copy(alpha = 0.45f)),
                 modifier = Modifier.weight(1f).clickable {
                     exportStartMs = currentEpochMs
@@ -434,14 +452,14 @@ fun SplitScrubOverlay(
                     text = exportStartMs?.let { "In ${formatPreciseTime(it, zoomIndex >= 4)}" } ?: "Start Here",
                     color = LiveGreen,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(vertical = 7.dp, horizontal = 8.dp),
                     maxLines = 1,
                 )
             }
             Surface(
-                color = WarnAmber.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(10.dp),
+                color = CardDark,
+                shape = RoundedCornerShape(7.dp),
                 border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.45f)),
                 modifier = Modifier.weight(1f).clickable {
                     exportEndMs = currentEpochMs
@@ -453,7 +471,7 @@ fun SplitScrubOverlay(
                     text = exportEndMs?.let { "Out ${formatPreciseTime(it, zoomIndex >= 4)}" } ?: "Finish Here",
                     color = WarnAmber,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(vertical = 7.dp, horizontal = 8.dp),
                     maxLines = 1,
                 )
@@ -461,24 +479,25 @@ fun SplitScrubOverlay(
             if (exportStartMs != null || exportEndMs != null) {
                 Surface(
                     color = CardDark,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(7.dp),
                     border = BorderStroke(1.dp, UniFiHairline),
                     modifier = Modifier.clickable { exportStartMs = null; exportEndMs = null },
-                ) { Text("✕", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)) }
+                ) { Text("✕", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)) }
             }
             Surface(
-                color = AccentCyan.copy(alpha = 0.18f),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f)),
+                color = CardDark,
+                shape = RoundedCornerShape(7.dp),
+                border = BorderStroke(1.dp, UniFiHairline),
                 modifier = Modifier.clickable { showDateTimePicker = true },
             ) {
                 Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Icon(Icons.Default.Schedule, contentDescription = "Pick Date/Time", tint = UniFiBlueSoft, modifier = Modifier.size(13.dp))
-                    Text("Time", color = UniFiBlueSoft, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    Icon(Icons.Default.Schedule, contentDescription = "Pick Date/Time", tint = TextBright, modifier = Modifier.size(13.dp))
+                    Text("Time", color = TextBright, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
+        // 5. Event Snap + Quick Hour/Camera Switcher Pills
         LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             item {
                 UniFiFilterPill("← 1h", false) {
@@ -506,6 +525,7 @@ fun SplitScrubOverlay(
             }
         }
 
+        // 6. shadcn Primary Talk + Outline Export MP4 + Audio + Share
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -525,20 +545,20 @@ fun SplitScrubOverlay(
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (talking) AlarmRed else AccentCyan,
-                    contentColor = Color.White,
+                    contentColor = if (talking) Color.White else PrimaryFg,
                 ),
-                shape = RoundedCornerShape(999.dp),
+                shape = RoundedCornerShape(8.dp),
                 contentPadding = PaddingValues(vertical = 9.dp, horizontal = 12.dp),
                 modifier = Modifier.weight(1.15f),
             ) {
                 Icon(if (talking) Icons.Default.Mic else Icons.Default.MicNone, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (talking) "Talking…" else "Talk", fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                Text(if (talking) "Talking…" else "Talk", fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp)
             }
 
             Surface(
-                color = Color(0xFF1A202D),
-                shape = RoundedCornerShape(999.dp),
+                color = CardDark,
+                shape = RoundedCornerShape(8.dp),
                 border = BorderStroke(1.dp, UniFiHairline),
                 modifier = Modifier.clickable {
                     val s = (exportStartMs?.div(1000L)) ?: (currentEpochSec - 15)
@@ -552,14 +572,14 @@ fun SplitScrubOverlay(
                 },
             ) {
                 Row(modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Icon(Icons.Default.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
-                    Text("Export MP4", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                    Icon(Icons.Default.Download, contentDescription = null, tint = TextBright, modifier = Modifier.size(15.dp))
+                    Text("Export MP4", color = TextBright, fontWeight = FontWeight.Medium, fontSize = 11.sp)
                 }
             }
 
             Surface(
-                color = Color(0xFF1A202D),
-                shape = CircleShape,
+                color = CardDark,
+                shape = RoundedCornerShape(8.dp),
                 border = BorderStroke(1.dp, UniFiHairline),
                 modifier = Modifier.size(36.dp).clickable { vodMuted = !vodMuted },
             ) {
@@ -574,8 +594,8 @@ fun SplitScrubOverlay(
             }
 
             Surface(
-                color = Color(0xFF1A202D),
-                shape = CircleShape,
+                color = CardDark,
+                shape = RoundedCornerShape(8.dp),
                 border = BorderStroke(1.dp, UniFiHairline),
                 modifier = Modifier.size(36.dp).clickable {
                     val s = (exportStartMs?.div(1000L)) ?: (currentEpochSec - 15)
@@ -628,6 +648,7 @@ fun SplitScrubOverlay(
                 }
             }
             splitMode -> {
+                // DEFAULT: Simultaneous Split (Top = Recorded Scrub, Bottom = Live Feed!)
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.fillMaxWidth().weight(0.54f).background(Color.Black)) {
                         ZoomableBox(modifier = Modifier.fillMaxSize()) {
@@ -665,6 +686,7 @@ fun SplitScrubOverlay(
                                 modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(8.dp)).background(UniFiGlass).padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
+                        // Bottom-left SCRUB date/time pill (clickable to open Date/Time Picker!)
                         Row(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -685,6 +707,7 @@ fun SplitScrubOverlay(
 
                     Spacer(Modifier.height(2.dp))
 
+                    // Simultaneous LIVE Feed (Sub stream for instant <0.3s load!)
                     Box(Modifier.fillMaxWidth().weight(0.46f).background(Color.Black)) {
                         ZoomableBox(modifier = Modifier.fillMaxSize(), onDoubleTap = { onOpenFullScreen(target.camera) }) {
                             LiveCameraPlayer(
@@ -714,6 +737,7 @@ fun SplitScrubOverlay(
                 }
             }
             else -> {
+                // Single Big Scrub Viewport
                 Box(Modifier.fillMaxSize().background(Color.Black)) {
                     ZoomableBox(modifier = Modifier.fillMaxSize()) {
                         AndroidView(
@@ -774,7 +798,7 @@ fun SplitScrubOverlay(
         ) {
             Box(Modifier.weight(1f).fillMaxHeight().background(Color.Black), content = videoPane)
             Column(
-                modifier = Modifier.width(320.dp).fillMaxHeight().background(Color(0xFF0D1016)).verticalScroll(rememberScrollState()).padding(10.dp),
+                modifier = Modifier.width(320.dp).fillMaxHeight().background(PanelDark).verticalScroll(rememberScrollState()).padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.Bottom),
                 content = scrubControls,
             )
@@ -787,7 +811,7 @@ fun SplitScrubOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF0D1016))
+                    .background(PanelDark)
                     .border(BorderStroke(1.dp, UniFiHairline))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -814,6 +838,10 @@ fun SplitScrubOverlay(
     }
 }
 
+/**
+ * Clean UniFi-style Date & Time Jump Dialog:
+ * Pick Day (Today / Yesterday / -2d..-6d) + 24-Hour Grid (00..23) + Minute Slider (:00..:59).
+ */
 @Composable
 private fun DateTimeJumpDialog(
     initialEpochSec: Long,
@@ -835,21 +863,22 @@ private fun DateTimeJumpDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF141822),
-        shape = RoundedCornerShape(18.dp),
+        containerColor = PanelDark,
+        shape = RoundedCornerShape(12.dp),
         title = {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Jump to Date & Time", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("Jump to Date & Time", color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Text(
                     text = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute),
-                    color = UniFiBlueSoft,
-                    fontWeight = FontWeight.ExtraBold,
+                    color = TextBright,
+                    fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,
                 )
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // 1. Day selector
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items((0..6).toList()) { d ->
                         val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -d) }
@@ -861,16 +890,17 @@ private fun DateTimeJumpDialog(
                         val sel = selectedDaysAgo == d
                         Surface(
                             color = if (sel) AccentCyan else CardDark,
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(1.dp, if (sel) AccentCyan else UniFiHairline),
                             modifier = Modifier.clickable { selectedDaysAgo = d },
                         ) {
-                            Text(lbl, color = if (sel) Color.White else TextBright, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                            Text(lbl, color = if (sel) PrimaryFg else TextBright, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                         }
                     }
                 }
 
-                Text("Hour (24h)", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                // 2. 24-Hour Grid (4 rows x 6 columns)
+                Text("Hour (24h)", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 val nowHour = nowCal.get(Calendar.HOUR_OF_DAY)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     (0..23).chunked(6).forEach { rowHours ->
@@ -881,10 +911,11 @@ private fun DateTimeJumpDialog(
                                 Surface(
                                     color = when {
                                         sel -> AccentCyan
-                                        isFuture -> Color(0xFF0E1118)
-                                        else -> Color(0xFF1B2130)
+                                        isFuture -> BgDark
+                                        else -> CardDark
                                     },
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, if (sel) AccentCyan else UniFiHairline),
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(30.dp)
@@ -893,7 +924,7 @@ private fun DateTimeJumpDialog(
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
                                             text = String.format(Locale.US, "%02d", h),
-                                            color = if (sel) Color.White else if (isFuture) Color(0x44FFFFFF) else TextBright,
+                                            color = if (sel) PrimaryFg else if (isFuture) Color(0x44A1A1AA) else TextBright,
                                             fontSize = 11.sp,
                                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                                         )
@@ -904,15 +935,17 @@ private fun DateTimeJumpDialog(
                     }
                 }
 
+                // 3. Minute Slider + Quick Quarter-Hour pills
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Minute: :${String.format(Locale.US, "%02d", selectedMinute)}", color = TextBright, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Minute: :${String.format(Locale.US, "%02d", selectedMinute)}", color = TextBright, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         listOf(0, 15, 30, 45).forEach { m ->
                             Surface(
                                 color = if (selectedMinute == m) AccentCyan else CardDark,
                                 shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, if (selectedMinute == m) AccentCyan else UniFiHairline),
                                 modifier = Modifier.clickable { selectedMinute = m },
-                            ) { Text(":${String.format(Locale.US, "%02d", m)}", color = Color.White, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) }
+                            ) { Text(":${String.format(Locale.US, "%02d", m)}", color = if (selectedMinute == m) PrimaryFg else TextBright, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) }
                         }
                     }
                 }
@@ -920,7 +953,7 @@ private fun DateTimeJumpDialog(
                     value = selectedMinute.toFloat(),
                     onValueChange = { selectedMinute = it.toInt().coerceIn(0, 59) },
                     valueRange = 0f..59f,
-                    colors = SliderDefaults.colors(thumbColor = AccentCyan, activeTrackColor = AccentCyan),
+                    colors = SliderDefaults.colors(thumbColor = AccentCyan, activeTrackColor = AccentCyan, inactiveTrackColor = ShadcnAccent),
                 )
             }
         },
@@ -937,9 +970,9 @@ private fun DateTimeJumpDialog(
                     val nowSec = System.currentTimeMillis() / 1000L
                     onJump((cal.timeInMillis / 1000L).coerceAtMost(nowSec - 10L))
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
-                shape = RoundedCornerShape(10.dp),
-            ) { Text("Jump to Time", fontWeight = FontWeight.Bold) }
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
+                shape = RoundedCornerShape(8.dp),
+            ) { Text("Jump to Time", fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = TextMuted) } },
     )
@@ -949,13 +982,13 @@ private fun DateTimeJumpDialog(
 private fun VideoGlassPill(text: String, active: Boolean, onClick: () -> Unit) {
     Text(
         text = text,
-        color = Color.White,
+        color = if (active) PrimaryFg else TextBright,
         fontSize = 10.sp,
-        fontWeight = FontWeight.Bold,
+        fontWeight = FontWeight.SemiBold,
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(if (active) AccentCyan else UniFiGlass)
-            .border(1.dp, if (active) AccentCyan else UniFiHairline, RoundedCornerShape(999.dp))
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (active) AccentCyan else CardDark)
+            .border(1.dp, if (active) AccentCyan else UniFiHairline, RoundedCornerShape(6.dp))
             .clickable { onClick() }
             .padding(horizontal = 8.dp, vertical = 4.dp),
     )
@@ -964,13 +997,13 @@ private fun VideoGlassPill(text: String, active: Boolean, onClick: () -> Unit) {
 @Composable
 private fun UniFiCtrlBtn(text: String, modifier: Modifier = Modifier, textColor: Color = TextBright, onClick: () -> Unit) {
     Surface(
-        color = Color(0xFF171C26),
-        shape = RoundedCornerShape(10.dp),
+        color = CardDark,
+        shape = RoundedCornerShape(7.dp),
         border = BorderStroke(1.dp, UniFiHairline),
         modifier = modifier.height(34.dp).clickable { onClick() },
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Text(text = text, color = textColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = text, color = textColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
         }
     }
 }

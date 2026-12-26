@@ -104,9 +104,9 @@ fun PrecisionScrubTimeline(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF131722))
-                .border(BorderStroke(1.dp, UniFiHairline), RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(8.dp))
+                .background(BgDark)
+                .border(BorderStroke(1.dp, UniFiHairline), RoundedCornerShape(8.dp))
                 .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
                 .pointerInput(Unit) {
                     awaitEachGesture {
@@ -213,7 +213,7 @@ fun PrecisionScrubTimeline(
                     val x1 = xOf(sMs).coerceIn(0f, w)
                     val x2 = xOf(eMs).coerceIn(0f, w)
                     if (x2 > x1) {
-                        drawRect(Color(0xFF1B2230), Offset(x1, 8f), Size((x2 - x1).coerceAtLeast(2f), h - 16f))
+                        drawRect(CardDark, Offset(x1, 8f), Size((x2 - x1).coerceAtLeast(2f), h - 16f))
                     }
                 }
 
@@ -233,7 +233,7 @@ fun PrecisionScrubTimeline(
                     val hash = abs(((bTime / 650L) * 2654435761L) % 100L).toFloat() / 100f
                     val amp = if (nearEvent) 0.45f + hash * 0.50f else 0.14f + hash * 0.22f
                     val bh = (maxBarH * amp).coerceAtLeast(5f)
-                    val barColor = if (nearEvent) Color(0xCC3898FF) else Color(0x4794A3B8)
+                    val barColor = if (nearEvent) Color(0xD9FAFAFA) else Color(0x5571717A)
                     drawRoundRect(
                         color = barColor,
                         topLeft = Offset(bx, h - 7f - bh),

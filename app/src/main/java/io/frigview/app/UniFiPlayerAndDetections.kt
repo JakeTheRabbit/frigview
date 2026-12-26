@@ -149,8 +149,8 @@ fun AlertsInboxScreen(
                     items(alerts, key = { it.id }) { alert ->
                         val alertSite = SettingsRepository.siteConfig(alert.siteId)
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF131720)),
-                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = PanelDark),
+                            shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, UniFiHairline),
                         ) {
                             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -190,31 +190,34 @@ fun AlertsInboxScreen(
                                                 onToast(if (r.isSuccess) "Saved MP4 to Movies/FrigView" else "Export failed")
                                             }
                                         },
-                                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
-                                        shape = RoundedCornerShape(9.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
+                                        shape = RoundedCornerShape(7.dp),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Export", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                        Text("Export", fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
                                     }
-                                    FilledTonalButton(
+                                    OutlinedButton(
                                         onClick = { knownAlertTarget = alert },
-                                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = LiveGreen.copy(alpha = 0.16f), contentColor = LiveGreen),
-                                        shape = RoundedCornerShape(9.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(containerColor = CardDark, contentColor = TextBright),
+                                        border = BorderStroke(1.dp, UniFiHairline),
+                                        shape = RoundedCornerShape(7.dp),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         modifier = Modifier.weight(1f),
-                                    ) { Text("Mark Known", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                                    ) { Text("Mark Known", fontWeight = FontWeight.Medium, fontSize = 11.sp) }
                                     FilledTonalIconButton(
                                         onClick = { onScrub(alert.siteId, alert.camera, alert.timestampSec - 5) },
-                                        colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color(0xFF1B212E), contentColor = TextBright),
-                                        modifier = Modifier.size(34.dp),
+                                        shape = RoundedCornerShape(7.dp),
+                                        colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = CardDark, contentColor = TextBright),
+                                        modifier = Modifier.size(34.dp).border(1.dp, UniFiHairline, RoundedCornerShape(7.dp)),
                                     ) { Icon(Icons.Default.PlayArrow, contentDescription = "Scrub", modifier = Modifier.size(18.dp)) }
                                     FilledTonalIconButton(
                                         onClick = { onDismiss(alert.id) },
-                                        colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color(0xFF1B212E), contentColor = AlarmRed),
-                                        modifier = Modifier.size(34.dp),
+                                        shape = RoundedCornerShape(7.dp),
+                                        colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = CardDark, contentColor = AlarmRed),
+                                        modifier = Modifier.size(34.dp).border(1.dp, UniFiHairline, RoundedCornerShape(7.dp)),
                                     ) { Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp)) }
                                 }
                             }
@@ -233,8 +236,8 @@ fun AlertsInboxScreen(
                     val evSite = SettingsRepository.siteConfig(ev.siteId)
                     val durSec = ((ev.endTime ?: (ev.startTime + 15.0)) - ev.startTime).toLong().coerceAtLeast(3L)
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF131720)),
-                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = PanelDark),
+                        shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, UniFiHairline),
                     ) {
                         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -289,22 +292,23 @@ fun AlertsInboxScreen(
                                             onToast(if (r.isSuccess) "Saved MP4 ($aud)" else "Export failed")
                                         }
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
-                                    shape = RoundedCornerShape(9.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
+                                    shape = RoundedCornerShape(7.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Export", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                    Text("Export", fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
                                 }
-                                FilledTonalButton(
+                                OutlinedButton(
                                     onClick = { knownEventTarget = ev },
-                                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = LiveGreen.copy(alpha = 0.16f), contentColor = LiveGreen),
-                                    shape = RoundedCornerShape(9.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(containerColor = CardDark, contentColor = TextBright),
+                                    border = BorderStroke(1.dp, UniFiHairline),
+                                    shape = RoundedCornerShape(7.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     modifier = Modifier.weight(1f),
-                                ) { Text("Mark Known", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                                ) { Text("Mark Known", fontWeight = FontWeight.Medium, fontSize = 11.sp) }
                                 FilledTonalIconButton(
                                     onClick = {
                                         val s = (ev.startTime.toLong() - 2).coerceAtLeast(0L)
@@ -315,13 +319,15 @@ fun AlertsInboxScreen(
                                             if (r.isFailure) onToast("Share failed")
                                         }
                                     },
-                                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color(0xFF1B212E), contentColor = TextBright),
-                                    modifier = Modifier.size(34.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = CardDark, contentColor = TextBright),
+                                    modifier = Modifier.size(34.dp).border(1.dp, UniFiHairline, RoundedCornerShape(7.dp)),
                                 ) { Icon(Icons.Default.Share, contentDescription = "Share", modifier = Modifier.size(16.dp)) }
                                 FilledTonalIconButton(
                                     onClick = { onDeleteEvent(ev) { if (it) runSearch() } },
-                                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color(0xFF1B212E), contentColor = AlarmRed),
-                                    modifier = Modifier.size(34.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = CardDark, contentColor = AlarmRed),
+                                    modifier = Modifier.size(34.dp).border(1.dp, UniFiHairline, RoundedCornerShape(7.dp)),
                                 ) { Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", modifier = Modifier.size(16.dp)) }
                             }
                         }
@@ -330,13 +336,13 @@ fun AlertsInboxScreen(
             }
         }
 
-        // 3. Bottom-Docked Thumb Filters + Search Bar (100% in thumb reach!)
+        // 3. shadcn Bottom-Docked Thumb Filters + Search Input
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF0D1016))
+                .background(PanelDark)
                 .border(BorderStroke(1.dp, UniFiHairline))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 7.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -351,9 +357,9 @@ fun AlertsInboxScreen(
                 item { UniFiFilterPill(if (searchExportAudio) "Audio ON" else "No Audio", searchExportAudio) { searchExportAudio = !searchExportAudio } }
                 item {
                     Surface(
-                        color = WarnAmber.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)),
+                        color = if (snoozeRemainingMin > 0L) WarnAmber.copy(alpha = 0.2f) else CardDark,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, if (snoozeRemainingMin > 0L) WarnAmber else UniFiHairline),
                         modifier = Modifier.clickable {
                             if (snoozeRemainingMin > 0L) onSnooze(0) else onSnooze(60)
                         },
@@ -362,15 +368,20 @@ fun AlertsInboxScreen(
                             text = if (snoozeRemainingMin > 0L) "Snoozed ${snoozeRemainingMin}m ✕" else "Snooze 1h",
                             color = WarnAmber,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         )
                     }
                 }
                 if (showAlertsOnly && settings.pendingAlerts.isNotEmpty()) {
                     item {
-                        Surface(color = AlarmRed.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp), modifier = Modifier.clickable { onDismissAll() }) {
-                            Text("Clear All", color = AlarmRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                        Surface(
+                            color = DestructiveBg,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, AlarmRed.copy(alpha = 0.5f)),
+                            modifier = Modifier.clickable { onDismissAll() },
+                        ) {
+                            Text("Clear All", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                         }
                     }
                 }
@@ -385,24 +396,24 @@ fun AlertsInboxScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(end = 6.dp)) {
                         Text(
                             text = "${searchDays}d",
-                            color = UniFiBlueSoft,
+                            color = TextBright,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.clickable {
                                 searchDays = when (searchDays) { 1 -> 7; 7 -> 30; else -> 1 }
                                 showAlertsOnly = false
                             }.padding(horizontal = 4.dp),
                         )
                         IconButton(onClick = { showAlertsOnly = false; runSearch() }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", tint = UniFiBlueSoft, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", tint = TextBright, modifier = Modifier.size(16.dp))
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(8.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = CardDark,
-                    unfocusedContainerColor = CardDark,
+                    focusedContainerColor = BgDark,
+                    unfocusedContainerColor = BgDark,
                     focusedBorderColor = AccentCyan,
                     unfocusedBorderColor = UniFiHairline,
                 ),
@@ -448,16 +459,16 @@ fun AlertsInboxScreen(
 fun UniFiFilterPill(text: String, selected: Boolean, badgeRed: Boolean = false, onClick: () -> Unit) {
     Surface(
         color = when {
-            selected -> AccentCyan.copy(alpha = 0.22f)
-            badgeRed -> AlarmRed.copy(alpha = 0.14f)
+            selected -> AccentCyan
+            badgeRed -> DestructiveBg
             else -> CardDark
         },
-        shape = RoundedCornerShape(999.dp),
+        shape = RoundedCornerShape(6.dp),
         border = BorderStroke(
             1.dp,
             when {
                 selected -> AccentCyan
-                badgeRed -> AlarmRed.copy(alpha = 0.45f)
+                badgeRed -> AlarmRed.copy(alpha = 0.55f)
                 else -> UniFiHairline
             }
         ),
@@ -466,13 +477,13 @@ fun UniFiFilterPill(text: String, selected: Boolean, badgeRed: Boolean = false, 
         Text(
             text = text,
             color = when {
-                selected -> UniFiBlueSoft
-                badgeRed -> Color(0xFFF87171)
+                selected -> PrimaryFg
+                badgeRed -> Color.White
                 else -> TextMuted
             },
             fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
 }

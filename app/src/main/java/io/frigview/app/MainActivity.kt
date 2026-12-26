@@ -55,15 +55,18 @@ class MainActivity : FragmentActivity() {
         setContent {
             val darkScheme = darkColorScheme(
                 primary = AccentCyan,
-                onPrimary = Color.White,
-                secondary = LiveGreen,
-                onSecondary = Color.White,
+                onPrimary = PrimaryFg,
+                secondary = ShadcnAccent,
+                onSecondary = TextBright,
                 background = BgDark,
                 surface = PanelDark,
                 surfaceVariant = CardDark,
                 onBackground = TextBright,
                 onSurface = TextBright,
                 onSurfaceVariant = TextMuted,
+                outline = UniFiHairline,
+                error = AlarmRed,
+                onError = Color.White,
             )
             val unlocked by isUnlockedState.collectAsState()
             val isInPip by isInPipModeState.collectAsState()
@@ -232,16 +235,15 @@ private fun FrigViewRoot(
 
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(22.dp),
-                                color = Color(0xF0141822),
+                                shape = RoundedCornerShape(10.dp),
+                                color = PanelDark,
                                 border = BorderStroke(1.dp, UniFiHairline),
-                                shadowElevation = 10.dp,
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 5.dp),
-                                    horizontalArrangement = Arrangement.SpaceAround,
+                                        .padding(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     val navItems = listOf(
@@ -252,14 +254,15 @@ private fun FrigViewRoot(
                                     )
                                     navItems.forEach { (idx, icon, label) ->
                                         val selected = tab == idx
-                                        val tint = if (selected) UniFiBlueSoft else TextMuted
+                                        val tint = if (selected) TextBright else TextMuted
                                         Column(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(15.dp))
-                                                .background(if (selected) AccentCyan.copy(alpha = 0.16f) else Color.Transparent)
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (selected) ShadcnAccent else Color.Transparent)
                                                 .clickable { tab = idx }
-                                                .padding(horizontal = 18.dp, vertical = 4.dp),
+                                                .padding(vertical = 6.dp),
                                         ) {
                                             if (idx == 2 && settings.pendingAlerts.isNotEmpty()) {
                                                 BadgedBox(
@@ -268,14 +271,14 @@ private fun FrigViewRoot(
                                                             Text("${settings.pendingAlerts.size}")
                                                         }
                                                     }
-                                                ) { Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp)) }
+                                                ) { Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp)) }
                                             } else {
-                                                Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
+                                                Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
                                             }
                                             Text(
                                                 text = label,
                                                 fontSize = 10.sp,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                                 color = tint,
                                             )
                                         }
@@ -375,19 +378,20 @@ private fun FrigViewRoot(
 
         if (toast != null && !isInPipMode) {
             Surface(
-                color = Color(0xF0161B26),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f)),
+                color = CardDark,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, UniFiHairline),
+                shadowElevation = 6.dp,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 96.dp, start = 20.dp, end = 20.dp),
+                    .padding(bottom = 128.dp, start = 20.dp, end = 20.dp),
             ) {
                 Text(
                     text = toast!!,
-                    color = Color.White,
+                    color = TextBright,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
         }

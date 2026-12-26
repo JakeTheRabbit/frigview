@@ -327,12 +327,13 @@ fun FullScreenLiveOverlay(
             item {
                 Button(
                     onClick = onOpenScrub,
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
                     Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Scrub", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Scrub", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                 }
             }
             item {
@@ -357,8 +358,9 @@ fun FullScreenLiveOverlay(
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (talking) AlarmRed else CardDark,
-                        contentColor = Color.White,
+                        contentColor = TextBright,
                     ),
+                    shape = RoundedCornerShape(8.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Icon(
@@ -398,12 +400,13 @@ fun FullScreenLiveOverlay(
             item {
                 FilledTonalButton(
                     onClick = { useMainStream = !useMainStream },
+                    shape = RoundedCornerShape(8.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = if (useMainStream) AccentCyan else CardDark,
-                        contentColor = if (useMainStream) BgDark else TextBright,
+                        contentColor = if (useMainStream) PrimaryFg else TextBright,
                     ),
-                ) { Text(if (useMainStream) "HD" else "SUB", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                ) { Text(if (useMainStream) "HD" else "SUB", fontWeight = FontWeight.SemiBold, fontSize = 11.sp) }
             }
         }
 

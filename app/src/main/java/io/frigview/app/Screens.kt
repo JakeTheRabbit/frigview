@@ -61,18 +61,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-val BgDark = Color(0xFF090B0E)
-val PanelDark = Color(0xFF0F131A)
-val CardDark = Color(0xFF141822)
-val AccentCyan = Color(0xFF006FFF)
-val UniFiBlueSoft = Color(0xFF3898FF)
-val UniFiHairline = Color(0x18FFFFFF)
-val UniFiGlass = Color(0xB80C0F14)
-val LiveGreen = Color(0xFF22C55E)
-val WarnAmber = Color(0xFFF59E0B)
-val AlarmRed = Color(0xFFEF4444)
-val TextBright = Color(0xFFF1F5F9)
-val TextMuted = Color(0xFF94A3B8)
+// Authentic shadcn/ui Dark Zinc palette
+val BgDark = Color(0xFF09090B)        // --background (zinc-950)
+val PanelDark = Color(0xFF0C0C0E)     // --card
+val CardDark = Color(0xFF18181B)      // --secondary / --muted (zinc-900)
+val ShadcnAccent = Color(0xFF27272A)  // --accent (zinc-800)
+val AccentCyan = Color(0xFFFAFAFA)    // --primary (zinc-50 crisp white)
+val PrimaryFg = Color(0xFF09090B)     // --primary-foreground (zinc-950)
+val UniFiBlueSoft = Color(0xFFE4E4E7) // zinc-200
+val UniFiHairline = Color(0xFF27272A) // --border / --input (zinc-800)
+val UniFiGlass = Color(0xE609090B)    // dark zinc scrim
+val LiveGreen = Color(0xFF10B981)     // emerald-500
+val WarnAmber = Color(0xFFF59E0B)     // amber-500
+val AlarmRed = Color(0xFFEF4444)      // destructive red-500
+val DestructiveBg = Color(0xFF7F1D1D) // red-900 destructive surface
+val TextBright = Color(0xFFFAFAFA)    // --foreground (zinc-50)
+val TextMuted = Color(0xFFA1A1AA)     // --muted-foreground (zinc-400)
 
 fun formatClock(epochSec: Long): String =
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(epochSec * 1000L))
@@ -130,24 +134,24 @@ fun BottomThumbControlBar(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0xE6141822),
+        shape = RoundedCornerShape(10.dp),
+        color = PanelDark,
         border = BorderStroke(1.dp, UniFiHairline),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .padding(horizontal = 5.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             LazyRow(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF0B0E14))
-                    .border(1.dp, UniFiHairline, RoundedCornerShape(12.dp))
-                    .padding(2.dp),
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CardDark)
+                    .border(1.dp, UniFiHairline, RoundedCornerShape(8.dp))
+                    .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 items(settings.sites, key = { it.id }) { site ->
@@ -155,28 +159,24 @@ fun BottomThumbControlBar(
                     val isUp = online[site.id] == true
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(6.dp))
                             .background(if (selected) AccentCyan else Color.Transparent)
                             .clickable { onSwitchSite(site.id) }
-                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                            .padding(horizontal = 13.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(6.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (isUp) {
-                                        if (selected) Color.White else LiveGreen
-                                    } else Color(0xFF64748B)
-                                )
+                                .background(if (isUp) LiveGreen else Color(0xFF52525B))
                         )
                         Text(
                             text = site.name,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             fontSize = 12.sp,
-                            color = if (selected) Color.White else TextMuted,
+                            color = if (selected) PrimaryFg else TextMuted,
                             maxLines = 1,
                         )
                     }
@@ -185,9 +185,9 @@ fun BottomThumbControlBar(
 
             val isNight = settings.securityMode == SecurityMode.NIGHT
             Surface(
-                color = if (isNight) AlarmRed.copy(alpha = 0.24f) else CardDark,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, if (isNight) AlarmRed.copy(alpha = 0.55f) else UniFiHairline),
+                color = if (isNight) DestructiveBg else CardDark,
+                shape = RoundedCornerShape(7.dp),
+                border = BorderStroke(1.dp, if (isNight) AlarmRed.copy(alpha = 0.6f) else UniFiHairline),
                 modifier = Modifier.clickable { onToggleMode() },
             ) {
                 Row(
@@ -198,21 +198,21 @@ fun BottomThumbControlBar(
                     Icon(
                         imageVector = if (isNight) Icons.Default.Nightlight else Icons.Default.WbSunny,
                         contentDescription = "Day/Night",
-                        tint = if (isNight) Color.White else WarnAmber,
+                        tint = if (isNight) TextBright else WarnAmber,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
                         text = if (isNight) "Night" else "Day",
                         fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isNight) Color.White else TextBright,
+                        fontWeight = FontWeight.Medium,
+                        color = TextBright,
                     )
                 }
             }
 
             Surface(
                 color = CardDark,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(7.dp),
                 border = BorderStroke(1.dp, UniFiHairline),
                 modifier = Modifier.clickable { onCycleGrid() },
             ) {
@@ -221,14 +221,14 @@ fun BottomThumbControlBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Icon(Icons.Default.GridView, contentDescription = "Grid", tint = TextBright, modifier = Modifier.size(14.dp))
-                    Text("${settings.gridColumns}x", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = UniFiBlueSoft)
+                    Icon(Icons.Default.GridView, contentDescription = "Grid", tint = TextMuted, modifier = Modifier.size(14.dp))
+                    Text("${settings.gridColumns}x", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextBright)
                 }
             }
 
             Surface(
                 color = CardDark,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(7.dp),
                 border = BorderStroke(1.dp, UniFiHairline),
                 modifier = Modifier.clickable { onRefresh() },
             ) {
@@ -441,11 +441,12 @@ private fun LiveWallPage(
                         )
                         Button(
                             onClick = onOpenSettings,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
                         ) {
                             Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Configure Frigate", fontWeight = FontWeight.Bold)
+                            Text("Configure Frigate", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -522,17 +523,17 @@ private fun LiveWallPage(
                 items(allGroups) { grp ->
                     val sel = selectedGroup == grp
                     Surface(
-                        color = if (sel) AccentCyan else CardDark,
-                        shape = RoundedCornerShape(999.dp),
+                        color = if (sel) AccentCyan else PanelDark,
+                        shape = RoundedCornerShape(6.dp),
                         border = BorderStroke(1.dp, if (sel) AccentCyan else UniFiHairline),
                         modifier = Modifier.clickable { selectedGroup = grp },
                     ) {
                         Text(
                             text = grp.replace('_', ' '),
-                            color = if (sel) Color.White else TextMuted,
+                            color = if (sel) PrimaryFg else TextMuted,
                             fontSize = 11.sp,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         )
                     }
                 }
@@ -610,29 +611,29 @@ private fun LiveWallPage(
             ) {
                 if (site.floodlightsEntity.isNotBlank()) {
                     Surface(
-                        color = if (ha.floodlightsOn) WarnAmber.copy(alpha = 0.18f) else CardDark,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, if (ha.floodlightsOn) WarnAmber.copy(alpha = 0.5f) else UniFiHairline),
+                        color = if (ha.floodlightsOn) AccentCyan else PanelDark,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (ha.floodlightsOn) AccentCyan else UniFiHairline),
                         modifier = Modifier.weight(1f).clickable { onToggleFloodlights() },
                     ) {
                         Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.LightMode, contentDescription = null, tint = if (ha.floodlightsOn) WarnAmber else TextMuted, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Default.LightMode, contentDescription = null, tint = if (ha.floodlightsOn) PrimaryFg else WarnAmber, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(if (ha.floodlightsOn) "Floodlights ON" else "Floodlights", color = if (ha.floodlightsOn) WarnAmber else TextBright, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (ha.floodlightsOn) "Floodlights ON" else "Floodlights", color = if (ha.floodlightsOn) PrimaryFg else TextBright, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
                 if (site.alarmsEntity.isNotBlank()) {
                     Surface(
-                        color = if (ha.alarmsOn) AlarmRed.copy(alpha = 0.28f) else Color(0xFF1F1316),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, AlarmRed.copy(alpha = if (ha.alarmsOn) 0.85f else 0.35f)),
+                        color = if (ha.alarmsOn) AlarmRed else PanelDark,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (ha.alarmsOn) AlarmRed else DestructiveBg),
                         modifier = Modifier.weight(1f).clickable { onToggleAlarms() },
                     ) {
                         Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Warning, contentDescription = null, tint = if (ha.alarmsOn) Color.White else Color(0xFFF87171), modifier = Modifier.size(15.dp))
+                            Icon(Icons.Default.Warning, contentDescription = null, tint = if (ha.alarmsOn) Color.White else AlarmRed, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(if (ha.alarmsOn) "STOP SIREN" else "Siren Ready", color = if (ha.alarmsOn) Color.White else Color(0xFFF87171), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (ha.alarmsOn) "STOP SIREN" else "Siren Ready", color = if (ha.alarmsOn) Color.White else Color(0xFFFCA5A5), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -665,14 +666,13 @@ fun CameraLiveCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = Color.Black),
-        shape = RoundedCornerShape(if (isHero) 14.dp else 10.dp),
+        shape = RoundedCornerShape(8.dp),
         border = BorderStroke(if (isMoving) 1.5.dp else 1.dp, borderColor),
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(if (isHero) 16f / 9f else 16f / 10f)
             .combinedClickable(onClick = onClick, onDoubleClick = onDoubleClick),
     ) {
-        // Zero-chrome edge-to-edge video with floating UniFi frosted-glass pills
         Box(Modifier.fillMaxSize()) {
             LiveCameraPlayer(
                 site = site,
@@ -682,14 +682,14 @@ fun CameraLiveCard(
                 reconnectEpoch = reconnectEpoch,
             )
 
-            // Subtle floating label pill (bottom-left on grid tiles, top-left on hero)
             Row(
                 modifier = Modifier
                     .align(if (isHero) Alignment.TopStart else Alignment.BottomStart)
-                    .padding(if (isHero) 8.dp else 5.dp)
-                    .clip(RoundedCornerShape(999.dp))
+                    .padding(if (isHero) 7.dp else 5.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .background(UniFiGlass)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .border(1.dp, UniFiHairline, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
@@ -701,27 +701,26 @@ fun CameraLiveCard(
                 )
                 Text(
                     text = camera.label,
-                    color = Color.White,
+                    color = TextBright,
                     fontSize = if (isHero) 11.sp else 10.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            // Active status badge or Favorite/Fullscreen floating controls
             if (isMoving) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(if (isHero) 8.dp else 5.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .padding(if (isHero) 7.dp else 5.dp)
+                        .clip(RoundedCornerShape(6.dp))
                         .background(if (hasPerson) AlarmRed else AccentCyan)
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                 ) {
                     Text(
                         text = activeLabels.joinToString(" ").uppercase(),
-                        color = Color.White,
+                        color = if (hasPerson) Color.White else PrimaryFg,
                         fontWeight = FontWeight.Bold,
                         fontSize = 8.5.sp,
                     )
@@ -730,9 +729,10 @@ fun CameraLiveCard(
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(if (isHero) 8.dp else 5.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .padding(if (isHero) 7.dp else 5.dp)
+                        .clip(RoundedCornerShape(6.dp))
                         .background(UniFiGlass)
+                        .border(1.dp, UniFiHairline, RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -741,14 +741,14 @@ fun CameraLiveCard(
                         Icon(
                             imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
                             contentDescription = "Favorite",
-                            tint = if (isFavorite) WarnAmber else Color(0xCCFFFFFF),
+                            tint = if (isFavorite) WarnAmber else TextMuted,
                             modifier = Modifier.size(13.dp).clickable { onToggleFavorite() },
                         )
                     }
                     Icon(
                         imageVector = Icons.Default.Fullscreen,
                         contentDescription = "Fullscreen",
-                        tint = UniFiBlueSoft,
+                        tint = TextBright,
                         modifier = Modifier.size(14.dp).clickable { onDoubleClick() },
                     )
                 }
