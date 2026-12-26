@@ -773,8 +773,14 @@ fun OutdoorSecurityScreen(
     onOpenScrub: (String, Long) -> Unit,
     onOpenFullScreen: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val outdoorCams = remember(cameras) { cameras.filter { it.isOutdoor }.ifEmpty { cameras.take(6) } }
     val hasHa = site.haUrl.isNotBlank() && site.haToken.isNotBlank()
+    var talkingCamId by remember(site.id) { mutableStateOf<String?>(null) }
+    val talkSession = remember(site.id) { TwoWayTalkSession() }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    DisposableEffect(talkSession) { onDispose { talkSession.stop() } }
 
     Column(modifier = Modifier.fillMaxSize().background(BgDark)) {
         if (outdoorCams.isEmpty()) {
@@ -788,23 +794,77 @@ fun OutdoorSecurityScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(outdoorCams, key = { "sec:${site.id}:${it.id}" }) { cam ->
-                    CameraLiveCard(
-                        site = site,
-                        camera = cam,
-                        activeLabels = motion[cam.id].orEmpty(),
-                        reconnectEpoch = reconnectEpoch,
-                        onClick = { onOpenScrub(cam.id, System.currentTimeMillis() / 1000L - 45) },
-                        onDoubleClick = { onOpenFullScreen(cam.id) },
-                    )
+                    val isTalkingHere = talkingCamId == cam.id
+                    Box(Modifier.fillMaxWidth()) {
+                        CameraLiveCard(
+                            site = site,
+                            camera = cam,
+                            activeLabels = motion[cam.id].orEmpty(),
+                            reconnectEpoch = reconnectEpoch,
+                            onClick = { onOpenScrub(cam.id, System.currentTimeMillis() / 1000L - 45) },
+                            onDoubleClick = { onOpenFullScreen(cam.id) },
+                        )
+                        Row(
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                color = if (isTalkingHere) AlarmRed else Color(0xD918181B),
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, if (isTalkingHere) AlarmRed else UniFiHairline),
+                                modifier = Modifier.size(40.dp).clickable {
+                                    if (isTalkingHere) {
+                                        talkSession.stop(); talkingCamId = null
+                                    } else {
+                                        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                        if (hasPerm) {
+                                            talkSession.stop()
+                                            talkingCamId = cam.id
+                                            talkSession.start(scope, site, cam, onStatus = {}, onEnded = { talkingCamId = null })
+                                        } else {
+                                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    }
+                                },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isTalkingHere) Icons.Default.Mic else Icons.Default.Campaign,
+                                        contentDescription = "Intercom Talk",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            if (hasHa && site.lockEntity.isNotBlank()) {
+                                val unlocked = haState.lockLocked == false
+                                Surface(
+                                    color = if (unlocked) LiveGreen else Color(0xD918181B),
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, if (unlocked) LiveGreen else UniFiHairline),
+                                    modifier = Modifier.size(40.dp).clickable { onToggleLock() },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (unlocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                            contentDescription = "Door Lock",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Bottom-docked Home Assistant Security Controls
+        // shadcn Access & Home Assistant Control Drawer
         Card(
             colors = CardDefaults.cardColors(containerColor = PanelDark),
-            shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
-            border = BorderStroke(1.dp, if (haState.alarmsOn) AlarmRed else Color(0xFF283244)),
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+            border = BorderStroke(1.dp, if (haState.alarmsOn) AlarmRed else UniFiHairline),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
