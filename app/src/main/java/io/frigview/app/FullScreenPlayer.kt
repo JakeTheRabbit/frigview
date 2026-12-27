@@ -302,14 +302,14 @@ fun FullScreenLiveOverlay(
             }
         }
 
-        if (showTts && site.haToken.isNotBlank() && site.ttsScriptEntity.isNotBlank()) {
+        if (showTts && site.hasHaConfigured() && site.ttsScriptEntity.isNotBlank()) {
             val phrases = listOf("Can I help you?", "Please leave delivery at the door.", "You are being recorded.")
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(phrases) { phrase ->
                     FilledTonalButton(
                         onClick = {
                             scope.launch {
-                                val r = HomeAssistantApi.speakCameraTts(site.haUrl, site.haToken, site.ttsScriptEntity, phrase)
+                                val r = HomeAssistantApi.speakCameraTts(site, site.ttsScriptEntity, phrase)
                                 onToast(if (r.isSuccess) "Spoke via cameras" else "TTS failed")
                             }
                         },

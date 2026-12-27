@@ -22,13 +22,13 @@ class AlertActionReceiver : BroadcastReceiver() {
                 val site = SettingsRepository.siteConfig(siteId)
                 when (action) {
                     ACTION_FLOODLIGHTS_ON -> {
-                        if (site.haUrl.isNotBlank() && site.haToken.isNotBlank() && site.floodlightsEntity.isNotBlank()) {
-                            HomeAssistantApi.setToggleEntity(site.haUrl, site.haToken, site.floodlightsEntity, true)
+                        if (site.hasHaConfigured() && site.floodlightsEntity.isNotBlank()) {
+                            HomeAssistantApi.setToggleEntity(site, site.floodlightsEntity, true)
                         }
                     }
                     ACTION_ALARMS_ON -> {
-                        if (site.haUrl.isNotBlank() && site.haToken.isNotBlank() && site.alarmsEntity.isNotBlank()) {
-                            HomeAssistantApi.setToggleEntity(site.haUrl, site.haToken, site.alarmsEntity, true)
+                        if (site.hasHaConfigured() && site.alarmsEntity.isNotBlank()) {
+                            HomeAssistantApi.setToggleEntity(site, site.alarmsEntity, true)
                         }
                     }
                     ACTION_DISMISS -> {

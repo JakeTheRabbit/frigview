@@ -8,15 +8,30 @@ enum class SecurityMode {
 }
 
 @Serializable
+data class CustomHeader(
+    val key: String = "",
+    val value: String = "",
+)
+
+@Serializable
 data class SiteConfig(
     val id: String,
     val name: String,
     val baseUrl: String = "",
+    val externalUrl: String = "",
     val rtspBaseUrl: String = "",
     val username: String = "",
     val password: String = "",
+    val customHeaders: List<CustomHeader> = emptyList(),
+    val proxyBasicUser: String = "",
+    val proxyBasicPass: String = "",
+    val clientCertPath: String = "",
+    val clientCertPassword: String = "",
+    val allowSelfSignedTls: Boolean = true,
     val haUrl: String = "",
+    val haExternalUrl: String = "",
     val haToken: String = "",
+    val haCustomHeaders: List<CustomHeader> = emptyList(),
     val alarmsEntity: String = "",
     val floodlightsEntity: String = "",
     val indoorLightsEntity: String = "",
@@ -25,7 +40,10 @@ data class SiteConfig(
     val ttsScriptEntity: String = "",
     val outdoorCameras: List<String> = emptyList(),
     val notificationsEnabled: Boolean = true,
-)
+) {
+    fun hasAnyUrl(): Boolean = baseUrl.isNotBlank() || externalUrl.isNotBlank()
+    fun hasHaConfigured(): Boolean = haToken.isNotBlank() && (haUrl.isNotBlank() || haExternalUrl.isNotBlank())
+}
 
 data class CameraInfo(
     val id: String,

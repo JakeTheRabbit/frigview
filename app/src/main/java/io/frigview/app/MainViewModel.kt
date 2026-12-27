@@ -104,7 +104,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activitySockets.values.forEach { it.close(1000, "reconnect") }
             activitySockets.clear()
             for (site in settings.value.sites) {
-                if (site.baseUrl.isBlank()) continue
+                if (!site.hasAnyUrl()) continue
+                FrigateApi.resolveActiveBase(site)
                 FrigateApi.ensureLogin(site)
                 val ws = FrigateApi.watchCameraActivity(site) { map ->
                     _activeMotion.value = _activeMotion.value + (site.id to map)
@@ -224,10 +225,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshSite(siteId: String) {
         val cfg = SettingsRepository.siteConfig(siteId)
-        if (cfg.baseUrl.isBlank()) {
+        if (!cfg.hasAnyUrl()) {
             _siteOnline.value = _siteOnline.value - siteId
             return
         }
+        FrigateApi.resolveActiveBase(cfg)
         val cams = FrigateApi.fetchCameras(cfg)
         _siteOnline.value = _siteOnline.value + (siteId to cams.isNotEmpty())
         if (cams.isNotEmpty()) {
@@ -240,7 +242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshStats(siteId: String) {
         viewModelScope.launch {
             val cfg = SettingsRepository.siteConfig(siteId)
-            if (cfg.baseUrl.isBlank()) return@launch
+            if (!cfg.hasAnyUrl()) return@launch
             val stats = FrigateApi.fetchStats(cfg)
             if (stats != null) _siteStats.value = _siteStats.value + (siteId to stats)
         }
@@ -248,19 +250,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshEventsForSite(siteId: String) {
         val cfg = SettingsRepository.siteConfig(siteId)
-        if (cfg.baseUrl.isBlank()) return
+        if (!cfg.hasAnyUrl()) return
         val evs = FrigateApi.fetchRecentEvents(cfg, limit = 30)
         if (evs.isNotEmpty()) _events.value = _events.value + (siteId to evs)
     }
 
     private suspend fun pollHaForSite(siteId: String) {
         val cfg = SettingsRepository.siteConfig(siteId)
-        if (cfg.haUrl.isBlank() || cfg.haToken.isBlank()) return
-        val alarms = if (cfg.alarmsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg.haUrl, cfg.haToken, cfg.alarmsEntity) else null
-        val flood = if (cfg.floodlightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg.haUrl, cfg.haToken, cfg.floodlightsEntity) else null
-        val indoor = if (cfg.indoorLightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg.haUrl, cfg.haToken, cfg.indoorLightsEntity) else null
-        val lock = if (cfg.lockEntity.isNotBlank()) HomeAssistantApi.getState(cfg.haUrl, cfg.haToken, cfg.lockEntity)?.let { it == "locked" } else null
-        val panel = if (cfg.alarmPanelEntity.isNotBlank()) HomeAssistantApi.getState(cfg.haUrl, cfg.haToken, cfg.alarmPanelEntity) else null
+        if (!cfg.hasHaConfigured()) return
+        HomeAssistantApi.resolveActiveHaBase(cfg)
+        val alarms = if (cfg.alarmsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.alarmsEntity) else null
+        val flood = if (cfg.floodlightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.floodlightsEntity) else null
+        val indoor = if (cfg.indoorLightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.indoorLightsEntity) else null
+        val lock = if (cfg.lockEntity.isNotBlank()) HomeAssistantApi.getState(cfg, cfg.lockEntity)?.let { it == "locked" } else null
+        val panel = if (cfg.alarmPanelEntity.isNotBlank()) HomeAssistantApi.getState(cfg, cfg.alarmPanelEntity) else null
 
         val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
         _haState.value = _haState.value + (
@@ -281,7 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val next = !cur.alarmsOn
         _haState.value = _haState.value + (siteId to cur.copy(busy = true))
         viewModelScope.launch {
-            val res = HomeAssistantApi.setToggleEntity(cfg.haUrl, cfg.haToken, cfg.alarmsEntity, next)
+            val res = HomeAssistantApi.setToggleEntity(cfg, cfg.alarmsEntity, next)
             if (res.isSuccess) {
                 _haState.value = _haState.value + (siteId to cur.copy(alarmsOn = next, busy = false, connected = true))
                 showToast(if (next) "Alarms ON" else "Alarms OFF")
@@ -298,7 +301,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val next = !cur.floodlightsOn
         _haState.value = _haState.value + (siteId to cur.copy(busy = true))
         viewModelScope.launch {
-            val res = HomeAssistantApi.setToggleEntity(cfg.haUrl, cfg.haToken, cfg.floodlightsEntity, next)
+            val res = HomeAssistantApi.setToggleEntity(cfg, cfg.floodlightsEntity, next)
             if (res.isSuccess) {
                 _haState.value = _haState.value + (siteId to cur.copy(floodlightsOn = next, busy = false, connected = true))
                 showToast(if (next) "Floodlights ON" else "Floodlights OFF")
@@ -314,7 +317,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
         val next = !cur.indoorLightsOn
         viewModelScope.launch {
-            val res = HomeAssistantApi.setToggleEntity(cfg.haUrl, cfg.haToken, cfg.indoorLightsEntity, next)
+            val res = HomeAssistantApi.setToggleEntity(cfg, cfg.indoorLightsEntity, next)
             if (res.isSuccess) {
                 _haState.value = _haState.value + (siteId to cur.copy(indoorLightsOn = next))
                 showToast(if (next) "Indoor lights ON" else "Indoor lights OFF")
@@ -327,7 +330,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
         val nextLock = !(cur.lockLocked ?: true)
         viewModelScope.launch {
-            val res = HomeAssistantApi.setLock(cfg.haUrl, cfg.haToken, cfg.lockEntity, nextLock)
+            val res = HomeAssistantApi.setLock(cfg, cfg.lockEntity, nextLock)
             if (res.isSuccess) {
                 _haState.value = _haState.value + (siteId to cur.copy(lockLocked = nextLock))
                 showToast(if (nextLock) "Locked" else "Unlocked")
@@ -338,7 +341,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun speakCameraTts(siteId: String, message: String) {
         val cfg = SettingsRepository.siteConfig(siteId)
         viewModelScope.launch {
-            val res = HomeAssistantApi.speakCameraTts(cfg.haUrl, cfg.haToken, cfg.ttsScriptEntity, message)
+            val res = HomeAssistantApi.speakCameraTts(cfg, cfg.ttsScriptEntity, message)
             showToast(if (res.isSuccess) "Spoke: \"$message\"" else "Camera TTS failed")
         }
     }

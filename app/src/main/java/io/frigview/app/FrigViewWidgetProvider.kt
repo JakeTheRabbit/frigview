@@ -34,14 +34,17 @@ class FrigViewWidgetProvider : AppWidgetProvider() {
                 SettingsRepository.init(context)
                 val settings = SettingsRepository.settings.value
                 val site = settings.activeSite()
-                val cams = if (site.baseUrl.isNotBlank()) FrigateApi.fetchCameras(site) else emptyList()
+                val cams = if (site.hasAnyUrl()) {
+                    FrigateApi.resolveActiveBase(site)
+                    FrigateApi.fetchCameras(site)
+                } else emptyList()
                 val cam = site.outdoorCameras.firstOrNull() ?: cams.firstOrNull()?.id
 
                 val snapBytes = if (cam != null) FrigateApi.fetchBytes(site, FrigateApi.latestSnapshotUrl(site, cam)) else null
                 val bmp = snapBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
 
-                val alarmsOn = HomeAssistantApi.getBoolean(site.haUrl, site.haToken, site.alarmsEntity) == true
-                val lightsOn = HomeAssistantApi.getBoolean(site.haUrl, site.haToken, site.floodlightsEntity) == true
+                val alarmsOn = if (site.hasHaConfigured()) HomeAssistantApi.getBoolean(site, site.alarmsEntity) == true else false
+                val lightsOn = if (site.hasHaConfigured()) HomeAssistantApi.getBoolean(site, site.floodlightsEntity) == true else false
                 val alertCount = settings.pendingAlerts.size
 
                 val openApp = PendingIntent.getActivity(
@@ -62,8 +65,8 @@ class FrigViewWidgetProvider : AppWidgetProvider() {
                     rv.setTextViewText(R.id.widget_alerts, "$alertCount Alert${if (alertCount == 1) "" else "s"}")
                     rv.setTextViewText(
                         R.id.widget_status,
-                        if (site.baseUrl.isBlank()) "Tap to configure Frigate"
-                        else if (site.haToken.isNotBlank()) "Alarms: ${if (alarmsOn) "ON" else "OFF"} · Lights: ${if (lightsOn) "ON" else "OFF"}"
+                        if (!site.hasAnyUrl()) "Tap to configure Frigate"
+                        else if (site.hasHaConfigured()) "Alarms: ${if (alarmsOn) "ON" else "OFF"} · Lights: ${if (lightsOn) "ON" else "OFF"}"
                         else "Connected · ${cams.size} cameras"
                     )
                     if (bmp != null) rv.setImageViewBitmap(R.id.widget_image, bmp)

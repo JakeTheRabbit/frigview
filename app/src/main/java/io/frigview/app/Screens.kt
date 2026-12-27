@@ -102,7 +102,7 @@ fun OfflineStatusBanner(
     val active = settings.activeSite()
     val activeOnline = online[active.id]
     Column(modifier = Modifier.fillMaxWidth().background(BgDark).statusBarsPadding()) {
-        if (active.baseUrl.isNotBlank() && activeOnline == false) {
+        if (active.hasAnyUrl() && activeOnline == false) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -377,7 +377,9 @@ private fun LiveWallPage(
     val detMs = stats?.detectorInferenceMs?.values?.firstOrNull()
     val statusBadge = buildString {
         append("${cameras.size} Online")
-        if (detMs != null) append(String.format(Locale.US, " Â· %.1fms", detMs))
+        if (detMs != null) append(String.format(Locale.US, " · %.1fms", detMs))
+        if (FrigateApi.isUsingExternalProxy(site)) append(" · Proxy")
+        if (site.clientCertPath.isNotBlank()) append(" · mTLS")
     }
     val isNight = settings.securityMode == SecurityMode.NIGHT
 
@@ -420,7 +422,7 @@ private fun LiveWallPage(
                     )
                 }
             }
-        } else if (site.baseUrl.isBlank()) {
+        } else if (!site.hasAnyUrl()) {
             Box(Modifier.fillMaxWidth().weight(1f).padding(24.dp), contentAlignment = Alignment.Center) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = PanelDark),
@@ -776,7 +778,7 @@ fun OutdoorSecurityScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val outdoorCams = remember(cameras) { cameras.filter { it.isOutdoor }.ifEmpty { cameras.take(6) } }
-    val hasHa = site.haUrl.isNotBlank() && site.haToken.isNotBlank()
+    val hasHa = site.hasHaConfigured()
     var talkingCamId by remember(site.id) { mutableStateOf<String?>(null) }
     val talkSession = remember(site.id) { TwoWayTalkSession() }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -883,7 +885,13 @@ fun OutdoorSecurityScreen(
                     } else {
                         Box(Modifier.size(8.dp).clip(CircleShape).background(if (haState.connected) LiveGreen else Color(0xFF64748B)))
                         Spacer(Modifier.width(5.dp))
-                        Text(if (haState.connected) "HA Connected" else "Connectingâ€¦", color = TextMuted, fontSize = 11.sp)
+                        Text(
+                            text = if (haState.connected) {
+                                if (HomeAssistantApi.isUsingHaCloud(site)) "HA Cloud" else "HA Connected"
+                            } else "Connecting…",
+                            color = if (haState.connected) LiveGreen else TextMuted,
+                            fontSize = 11.sp,
+                        )
                     }
                 }
 
@@ -1324,14 +1332,48 @@ private fun SiteEditorCard(
     onSave: (SiteConfig) -> Unit,
     onRemove: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var draft by remember(site) { mutableStateOf(site) }
     var outdoorCsv by remember(site) { mutableStateOf(site.outdoorCameras.joinToString(", ")) }
-    var showHaFields by remember(site.id) { mutableStateOf(site.haUrl.isNotBlank() || site.haToken.isNotBlank()) }
+    var showProxyAuth by remember(site.id) {
+        mutableStateOf(
+            site.externalUrl.isNotBlank() ||
+                site.customHeaders.isNotEmpty() ||
+                site.proxyBasicUser.isNotBlank() ||
+                site.clientCertPath.isNotBlank()
+        )
+    }
+    var showHaFields by remember(site.id) { mutableStateOf(site.haUrl.isNotBlank() || site.haExternalUrl.isNotBlank() || site.haToken.isNotBlank()) }
+    var testStatus by remember(site.id) { mutableStateOf<String?>(null) }
+    var haTestStatus by remember(site.id) { mutableStateOf<String?>(null) }
+    var testing by remember(site.id) { mutableStateOf(false) }
 
-    Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
+    val certPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            SettingsRepository.importClientCert(uri, draft.id)
+                .onSuccess { savedPath ->
+                    draft = draft.copy(clientCertPath = savedPath)
+                    testStatus = "Imported client certificate (.p12)"
+                }
+                .onFailure { testStatus = "Cert import failed: ${it.message}" }
+        }
+    }
+
+    val certInspection = remember(draft.clientCertPath, draft.clientCertPassword) {
+        if (draft.clientCertPath.isBlank()) null
+        else NetworkClients.inspectClientCert(draft.clientCertPath, draft.clientCertPassword)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = PanelDark),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, UniFiHairline),
+    ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(draft.name.ifBlank { "Frigate Instance" }, color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                Text(draft.name.ifBlank { "Frigate Instance" }, color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 if (canRemove) {
                     TextButton(onClick = onRemove) { Text("Remove", color = AlarmRed, fontSize = 12.sp) }
                 }
@@ -1346,22 +1388,22 @@ private fun SiteEditorCard(
             OutlinedTextField(
                 value = draft.baseUrl,
                 onValueChange = { draft = draft.copy(baseUrl = it) },
-                label = { Text("Frigate URL") },
-                placeholder = { Text("http://192.168.1.50:5000 or https://host:8971") },
+                label = { Text("Local / Primary Frigate URL") },
+                placeholder = { Text("http://192.168.1.50:5000 or https://host/frigate") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = draft.rtspBaseUrl,
                 onValueChange = { draft = draft.copy(rtspBaseUrl = it) },
-                label = { Text("RTSP Base URL (optional â€” leave blank for MSE)") },
+                label = { Text("LAN RTSP Base URL (optional — leave blank for MSE)") },
                 placeholder = { Text("rtsp://192.168.1.50:8554") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = draft.username, onValueChange = { draft = draft.copy(username = it) }, label = { Text("User (opt)") }, singleLine = true, modifier = Modifier.weight(1f))
-                OutlinedTextField(value = draft.password, onValueChange = { draft = draft.copy(password = it) }, label = { Text("Pass (opt)") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(value = draft.username, onValueChange = { draft = draft.copy(username = it) }, label = { Text("Frigate User") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(value = draft.password, onValueChange = { draft = draft.copy(password = it) }, label = { Text("Frigate Pass") }, singleLine = true, modifier = Modifier.weight(1f))
             }
             OutlinedTextField(
                 value = outdoorCsv,
@@ -1375,29 +1417,273 @@ private fun SiteEditorCard(
                 draft = draft.copy(notificationsEnabled = it)
             }
 
+            // Reverse Proxy, Custom Headers (Pangolin / Cloudflare Access / Immich-style) & mTLS
+            HorizontalDivider(color = UniFiHairline)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(CardDark)
+                    .border(1.dp, UniFiHairline, RoundedCornerShape(7.dp))
+                    .clickable { showProxyAuth = !showProxyAuth }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.VpnKey, contentDescription = null, tint = LiveGreen, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Reverse Proxy, Custom Headers & mTLS", color = TextBright, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    val summary = buildList {
+                        if (draft.externalUrl.isNotBlank()) add("External URL")
+                        if (draft.customHeaders.isNotEmpty()) add("${draft.customHeaders.size} header(s)")
+                        if (draft.proxyBasicUser.isNotBlank()) add("Basic Auth")
+                        if (draft.clientCertPath.isNotBlank()) add("mTLS .p12")
+                    }.joinToString(" · ").ifBlank { "Pangolin · Cloudflare Access · Nginx / Caddy / Traefik" }
+                    Text(summary, color = TextMuted, fontSize = 10.5.sp)
+                }
+                Icon(if (showProxyAuth) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null, tint = TextMuted)
+            }
+
+            if (showProxyAuth) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgDark)
+                        .border(1.dp, UniFiHairline, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = draft.externalUrl,
+                        onValueChange = { draft = draft.copy(externalUrl = it) },
+                        label = { Text("External / Reverse Proxy URL (auto-failover off LAN)") },
+                        placeholder = { Text("https://frigate.yourdomain.com or .../frigate") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Text("Custom HTTP Headers (sent on API, MSE, VOD & Thumbnails)", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+
+                    // 1-tap Presets: Pangolin, Cloudflare Access, API Key, Blank Header
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            UniFiFilterPill("+ Pangolin", false) {
+                                val existingKeys = draft.customHeaders.map { it.key.lowercase() }.toSet()
+                                val toAdd = buildList {
+                                    if ("p-access-token-id" !in existingKeys) add(CustomHeader("P-Access-Token-Id", ""))
+                                    if ("p-access-token" !in existingKeys) add(CustomHeader("P-Access-Token", ""))
+                                }
+                                if (toAdd.isNotEmpty()) draft = draft.copy(customHeaders = draft.customHeaders + toAdd)
+                            }
+                        }
+                        item {
+                            UniFiFilterPill("+ Cloudflare", false) {
+                                val existingKeys = draft.customHeaders.map { it.key.lowercase() }.toSet()
+                                val toAdd = buildList {
+                                    if ("cf-access-client-id" !in existingKeys) add(CustomHeader("CF-Access-Client-Id", ""))
+                                    if ("cf-access-client-secret" !in existingKeys) add(CustomHeader("CF-Access-Client-Secret", ""))
+                                }
+                                if (toAdd.isNotEmpty()) draft = draft.copy(customHeaders = draft.customHeaders + toAdd)
+                            }
+                        }
+                        item {
+                            UniFiFilterPill("+ API Key", false) {
+                                draft = draft.copy(customHeaders = draft.customHeaders + CustomHeader("X-Api-Key", ""))
+                            }
+                        }
+                        item {
+                            UniFiFilterPill("+ Header", false) {
+                                draft = draft.copy(customHeaders = draft.customHeaders + CustomHeader("", ""))
+                            }
+                        }
+                    }
+
+                    draft.customHeaders.forEachIndexed { idx, hdr ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = hdr.key,
+                                onValueChange = { nextKey ->
+                                    draft = draft.copy(customHeaders = draft.customHeaders.mapIndexed { i, h -> if (i == idx) h.copy(key = nextKey) else h })
+                                },
+                                label = { Text("Header", fontSize = 10.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.95f),
+                            )
+                            OutlinedTextField(
+                                value = hdr.value,
+                                onValueChange = { nextVal ->
+                                    draft = draft.copy(customHeaders = draft.customHeaders.mapIndexed { i, h -> if (i == idx) h.copy(value = nextVal) else h })
+                                },
+                                label = { Text("Value", fontSize = 10.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.15f),
+                            )
+                            IconButton(
+                                onClick = { draft = draft.copy(customHeaders = draft.customHeaders.filterIndexed { i, _ -> i != idx }) },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove header", tint = AlarmRed, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = UniFiHairline)
+                    Text("Reverse Proxy Basic Auth (optional)", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = draft.proxyBasicUser,
+                            onValueChange = { draft = draft.copy(proxyBasicUser = it) },
+                            label = { Text("Proxy User") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = draft.proxyBasicPass,
+                            onValueChange = { draft = draft.copy(proxyBasicPass = it) },
+                            label = { Text("Proxy Pass") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    HorizontalDivider(color = UniFiHairline)
+                    Text("mTLS Client Certificate (PKCS#12 .p12 / .pfx)", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = { certPicker.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*")) },
+                            shape = RoundedCornerShape(7.dp),
+                            border = BorderStroke(1.dp, UniFiHairline),
+                            colors = ButtonDefaults.outlinedButtonColors(containerColor = CardDark, contentColor = TextBright),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (draft.clientCertPath.isBlank()) "Import .p12 / .pfx Cert" else "Replace Client Cert", fontSize = 11.5.sp)
+                        }
+                        if (draft.clientCertPath.isNotBlank()) {
+                            TextButton(onClick = { draft = draft.copy(clientCertPath = "", clientCertPassword = "") }) {
+                                Text("Remove", color = AlarmRed, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    if (draft.clientCertPath.isNotBlank()) {
+                        OutlinedTextField(
+                            value = draft.clientCertPassword,
+                            onValueChange = { draft = draft.copy(clientCertPassword = it) },
+                            label = { Text("Certificate Passphrase (if encrypted)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        certInspection?.let { res ->
+                            Text(
+                                text = res.getOrElse { "✗ ${it.message ?: "Invalid cert or passphrase"}" },
+                                color = if (res.isSuccess) LiveGreen else AlarmRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+
+                    SettingSwitch(
+                        title = "Allow Self-Signed TLS Certificates",
+                        subtitle = "Turn OFF to enforce strict public CA verification",
+                        checked = draft.allowSelfSignedTls,
+                        onCheckedChange = { draft = draft.copy(allowSelfSignedTls = it) },
+                    )
+                }
+            }
+
             // Optional Home Assistant integration toggle
             TextButton(onClick = { showHaFields = !showHaFields }) {
-                Icon(if (showHaFields) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null, tint = AccentCyan)
+                Icon(if (showHaFields) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null, tint = TextBright)
                 Spacer(Modifier.width(4.dp))
-                Text(if (showHaFields) "Hide Home Assistant Settings" else "Connect Home Assistant (Optional)", color = AccentCyan, fontSize = 12.sp)
+                Text(if (showHaFields) "Hide Home Assistant Settings" else "Connect Home Assistant (Optional)", color = TextBright, fontSize = 12.sp)
             }
 
             if (showHaFields) {
                 OutlinedTextField(
                     value = draft.haUrl,
                     onValueChange = { draft = draft.copy(haUrl = it) },
-                    label = { Text("Home Assistant URL") },
+                    label = { Text("Local Home Assistant URL (optional if using HA Cloud)") },
                     placeholder = { Text("http://192.168.1.50:8123") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = draft.haExternalUrl,
+                    onValueChange = { draft = draft.copy(haExternalUrl = it) },
+                    label = { Text("Home Assistant Cloud (Nabu Casa) / External URL") },
+                    placeholder = { Text("https://xxxxxxxx.ui.nabu.casa") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = draft.haToken,
                     onValueChange = { draft = draft.copy(haToken = it) },
-                    label = { Text("Home Assistant Long-Lived Token") },
+                    label = { Text("Home Assistant Long-Lived Access Token") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                haTestStatus = "Testing Home Assistant…"
+                                val res = HomeAssistantApi.testHaConnection(draft)
+                                haTestStatus = res.getOrElse { "HA Failed: ${it.message}" }
+                            }
+                        },
+                        shape = RoundedCornerShape(7.dp),
+                        border = BorderStroke(1.dp, UniFiHairline),
+                        colors = ButtonDefaults.outlinedButtonColors(containerColor = CardDark, contentColor = TextBright),
+                    ) { Text("Test HA / Cloud", fontSize = 11.sp) }
+                    UniFiFilterPill("+ HA Header", false) {
+                        draft = draft.copy(haCustomHeaders = draft.haCustomHeaders + CustomHeader("", ""))
+                    }
+                }
+                haTestStatus?.let { msg ->
+                    Text(
+                        text = msg,
+                        color = if (msg.startsWith("Connected")) LiveGreen else WarnAmber,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                draft.haCustomHeaders.forEachIndexed { idx, hdr ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = hdr.key,
+                            onValueChange = { nk -> draft = draft.copy(haCustomHeaders = draft.haCustomHeaders.mapIndexed { i, h -> if (i == idx) h.copy(key = nk) else h }) },
+                            label = { Text("HA Header", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.95f),
+                        )
+                        OutlinedTextField(
+                            value = hdr.value,
+                            onValueChange = { nv -> draft = draft.copy(haCustomHeaders = draft.haCustomHeaders.mapIndexed { i, h -> if (i == idx) h.copy(value = nv) else h }) },
+                            label = { Text("Value", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.15f),
+                        )
+                        IconButton(
+                            onClick = { draft = draft.copy(haCustomHeaders = draft.haCustomHeaders.filterIndexed { i, _ -> i != idx }) },
+                            modifier = Modifier.size(30.dp),
+                        ) { Icon(Icons.Default.Close, contentDescription = "Remove", tint = AlarmRed, modifier = Modifier.size(16.dp)) }
+                    }
+                }
                 OutlinedTextField(
                     value = draft.alarmsEntity,
                     onValueChange = { draft = draft.copy(alarmsEntity = it) },
@@ -1442,13 +1728,47 @@ private fun SiteEditorCard(
                 )
             }
 
-            Button(
-                onClick = {
-                    val cams = outdoorCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                    onSave(draft.copy(outdoorCameras = cams))
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Save ${draft.name.ifBlank { "Instance" }}") }
+            testStatus?.let { msg ->
+                Text(
+                    text = msg,
+                    color = if (msg.startsWith("Connected") || msg.startsWith("Imported")) LiveGreen else WarnAmber,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val cleanedHeaders = draft.customHeaders.filter { it.key.isNotBlank() }
+                        val candidate = draft.copy(customHeaders = cleanedHeaders)
+                        scope.launch {
+                            testing = true
+                            testStatus = "Testing connection…"
+                            val res = FrigateApi.testConnection(candidate)
+                            testStatus = res.getOrElse { "Failed: ${it.message}" }
+                            testing = false
+                        }
+                    },
+                    enabled = !testing,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, UniFiHairline),
+                    colors = ButtonDefaults.outlinedButtonColors(containerColor = CardDark, contentColor = TextBright),
+                    modifier = Modifier.weight(0.85f),
+                ) { Text(if (testing) "Testing…" else "Test", fontWeight = FontWeight.Medium) }
+
+                Button(
+                    onClick = {
+                        val cams = outdoorCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                        val cleanedHeaders = draft.customHeaders.filter { it.key.isNotBlank() }
+                        val cleanedHaHeaders = draft.haCustomHeaders.filter { it.key.isNotBlank() }
+                        onSave(draft.copy(outdoorCameras = cams, customHeaders = cleanedHeaders, haCustomHeaders = cleanedHaHeaders))
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
+                    modifier = Modifier.weight(1.15f),
+                ) { Text("Save ${draft.name.ifBlank { "Instance" }}", fontWeight = FontWeight.SemiBold) }
+            }
         }
     }
 }

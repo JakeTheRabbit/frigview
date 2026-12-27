@@ -40,15 +40,28 @@ object SettingsRepository {
         } else {
             save(_settings.value)
         }
+        NetworkClients.syncSiteConfigs(_settings.value.sites)
     }
 
     private fun settingsFile(): File = File(appContext.filesDir, "frigview_settings.json")
     fun allowedCarsDir(): File = File(appContext.filesDir, "allowed_cars").apply { mkdirs() }
     fun alertThumbsDir(): File = File(appContext.filesDir, "alert_thumbs").apply { mkdirs() }
+    fun clientCertsDir(): File = File(appContext.filesDir, "client_certs").apply { mkdirs() }
+
+    fun importClientCert(uri: Uri, siteId: String): Result<String> = runCatching {
+        val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("Could not read certificate file")
+        if (bytes.isEmpty()) error("Certificate file is empty")
+        val safeId = siteId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.ifBlank { "site" }
+        val dest = File(clientCertsDir(), "$safeId.p12")
+        dest.writeBytes(bytes)
+        dest.absolutePath
+    }
 
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         _settings.value = next
+        NetworkClients.syncSiteConfigs(next.sites)
         save(next)
     }
 
@@ -72,6 +85,7 @@ object SettingsRepository {
     fun exportConfigJson(compact: Boolean = false): String {
         val cur = _settings.value
         val portable = cur.copy(
+            sites = cur.sites.map { it.copy(clientCertPath = "", clientCertPassword = "") },
             pendingAlerts = emptyList(),
             allowedCars = cur.allowedCars.map { it.copy(imagePath = "", signature = null) },
         )

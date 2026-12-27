@@ -48,7 +48,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(UnstableApi::class)
-class FrigateMseDataSource(private val wsUrl: String) : BaseDataSource(true) {
+class FrigateMseDataSource(private val site: SiteConfig, private val wsUrl: String) : BaseDataSource(true) {
     private val queue = LinkedBlockingQueue<ByteArray>(96)
     private val closed = AtomicBoolean(false)
     private var ws: WebSocket? = null
@@ -69,7 +69,7 @@ class FrigateMseDataSource(private val wsUrl: String) : BaseDataSource(true) {
         if (cookieHeader.isNotBlank()) rb.header("Cookie", cookieHeader)
         NetworkClients.frigateTokenFor(wsUrl)?.let { rb.header("Authorization", "Bearer $it") }
 
-        ws = NetworkClients.streamOkHttp.newWebSocket(rb.build(), object : WebSocketListener() {
+        ws = NetworkClients.clientFor(site, streaming = true).newWebSocket(rb.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send("""{"type":"mse","value":"video/mp4; codecs=\"avc1.640029,hvc1.1.6.L153.B0\""}""")
             }
@@ -130,8 +130,8 @@ class FrigateMseDataSource(private val wsUrl: String) : BaseDataSource(true) {
         }
     }
 
-    class Factory(private val wsUrl: String) : DataSource.Factory {
-        override fun createDataSource(): DataSource = FrigateMseDataSource(wsUrl)
+    class Factory(private val site: SiteConfig, private val wsUrl: String) : DataSource.Factory {
+        override fun createDataSource(): DataSource = FrigateMseDataSource(site, wsUrl)
     }
 }
 
@@ -157,7 +157,7 @@ fun LiveCameraPlayer(
         }
     }
 
-    val exoPlayer = remember(site.id, site.baseUrl, site.rtspBaseUrl, streamName, reconnectEpoch, retryNonce) {
+    val exoPlayer = remember(site.id, site.baseUrl, site.externalUrl, site.rtspBaseUrl, site.clientCertPath, site.customHeaders, streamName, reconnectEpoch, retryNonce) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(300, 1200, 100, 250)
             .build()
@@ -169,7 +169,8 @@ fun LiveCameraPlayer(
             .apply {
                 volume = if (mute) 0f else 1f
                 playWhenReady = true
-                val source = if (site.rtspBaseUrl.isNotBlank()) {
+                val useDirectRtsp = site.rtspBaseUrl.isNotBlank() && !FrigateApi.isUsingExternalProxy(site)
+                val source = if (useDirectRtsp) {
                     val rtspUrl = "${site.rtspBaseUrl.trim().trimEnd('/')}/$streamName"
                     RtspMediaSource.Factory()
                         .setForceUseRtpTcp(true)
@@ -179,7 +180,7 @@ fun LiveCameraPlayer(
                     val wsUrl = FrigateApi.mseWsUrl(site, streamName)
                     val fmp4Factory = ExtractorsFactory { arrayOf(FragmentedMp4Extractor()) }
                     ProgressiveMediaSource.Factory(
-                        FrigateMseDataSource.Factory(wsUrl),
+                        FrigateMseDataSource.Factory(site, wsUrl),
                         fmp4Factory,
                     ).createMediaSource(MediaItem.fromUri("mse://$streamName"))
                 }
@@ -255,7 +256,7 @@ fun buildVodPlayer(
     muteAudio: Boolean = true,
 ): ExoPlayer {
     val vodUrl = FrigateApi.vodHlsUrl(site, camera, windowStartSec, windowEndSec)
-    val httpFactory = OkHttpDataSource.Factory(NetworkClients.okHttp)
+    val httpFactory = OkHttpDataSource.Factory(NetworkClients.clientFor(site, streaming = false))
     val hlsSource = HlsMediaSource.Factory(httpFactory)
         .setAllowChunklessPreparation(true)
         .createMediaSource(MediaItem.fromUri(vodUrl))

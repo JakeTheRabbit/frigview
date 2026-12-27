@@ -40,7 +40,8 @@ class AlertMonitorService : Service() {
             val prefs = s.notifPrefs
             if (prefs.enabled && shouldMonitorNow(s)) {
                 for (site in s.sites) {
-                    if (site.notificationsEnabled && site.baseUrl.isNotBlank()) {
+                    if (site.notificationsEnabled && site.hasAnyUrl()) {
+                        FrigateApi.resolveActiveBase(site)
                         checkSite(site, prefs)
                     }
                 }
