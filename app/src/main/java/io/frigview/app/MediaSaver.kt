@@ -116,9 +116,11 @@ object MediaSaver {
     ): File? {
         val s = minOf(startSec, endSec)
         val e = maxOf(startSec, endSec).coerceAtLeast(s + 2)
-        val bytes = FrigateApi.fetchBytes(site, FrigateApi.clipMp4Url(site, camera, s, e)) ?: return null
         val tmpIn = File.createTempFile("frigview_in_", ".mp4", context.cacheDir)
-        tmpIn.writeBytes(bytes)
+        if (!FrigateApi.download(site, FrigateApi.clipMp4Url(site, camera, s, e), tmpIn)) {
+            tmpIn.delete()
+            return null
+        }
         if (includeAudio) return tmpIn
 
         val tmpOut = File.createTempFile("frigview_muted_", ".mp4", context.cacheDir)
@@ -127,8 +129,10 @@ object MediaSaver {
             tmpIn.delete()
             tmpOut
         } catch (_: Throwable) {
+            // Never hand over a clip with sound when the user asked for none.
             tmpOut.delete()
-            tmpIn
+            tmpIn.delete()
+            null
         }
     }
 

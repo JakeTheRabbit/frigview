@@ -207,8 +207,8 @@ fun PrecisionScrubTimeline(
 
                 // 2. Recorded segments backdrop
                 for (seg in segments) {
-                    val sMs = seg.startTime * 1000L
-                    val eMs = seg.endTime * 1000L
+                    val sMs = seg.startMs
+                    val eMs = seg.endMs
                     if (eMs < viewStartMs || sMs > viewStartMs + viewSpanMs) continue
                     val x1 = xOf(sMs).coerceIn(0f, w)
                     val x2 = xOf(eMs).coerceIn(0f, w)

@@ -50,10 +50,10 @@ val VERTICAL_ZOOM_SPANS_MS = listOf(
     300_000L to "5m",
     60_000L to "1m",
     15_000L to "15s",
-    5_000L to "5s (Frame)",
+    5_000L to "5s",
 )
 
-private val rulerTimeFmt = SimpleDateFormat("h:mm a", Locale.getDefault())
+private val rulerTimeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
 private val rulerSecFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
 /**
@@ -86,6 +86,9 @@ fun VerticalScrubTimeline(
 
     // Remembered latest values for smooth continuous pointer gesture handling
     val latestCurrentMs by rememberUpdatedState(currentEpochMs)
+    // The gesture below outlives the footage it started with, and must not go by what was loaded then.
+    val latestOnScrub by rememberUpdatedState(onScrubToMs)
+    val latestOnPinch by rememberUpdatedState(onPinchZoom)
     val latestSpanMs by rememberUpdatedState(viewSpanMs)
     var heightPx by remember { mutableIntStateOf(1) }
 
@@ -120,9 +123,9 @@ fun VerticalScrubTimeline(
     val rulerTextPaint = remember(density) {
         android.graphics.Paint().apply {
             isAntiAlias = true
-            color = android.graphics.Color.argb(175, 161, 161, 170) // zinc-400
-            textSize = with(density) { 10.sp.toPx() }
-            typeface = android.graphics.Typeface.MONOSPACE
+            color = android.graphics.Color.argb(175, 161, 161, 161)
+            textSize = with(density) { 11.sp.toPx() }
+            typeface = android.graphics.Typeface.SANS_SERIF
         }
     }
 
@@ -150,7 +153,7 @@ fun VerticalScrubTimeline(
                             val zoom = event.calculateZoom()
                             if (abs(zoom - 1f) > 0.04f) {
                                 pinched = true
-                                onPinchZoom(zoom)
+                                latestOnPinch(zoom)
                             }
                             pressed.forEach { it.consume() }
                             continue
@@ -168,14 +171,14 @@ fun VerticalScrubTimeline(
                                 val raw = baseEpochMs + deltaMs
                                 val snapped = if (latestSpanMs <= 15_000L) (raw / 33L) * 33L else raw
                                 lastEpochMs = snapped
-                                onScrubToMs(snapped, true)
+                                latestOnScrub(snapped, true)
                                 change.consume()
                             }
                         }
                     }
 
                     if (moved && !pinched) {
-                        onScrubToMs(lastEpochMs, false)
+                        latestOnScrub(lastEpochMs, false)
                     }
                 }
             }
@@ -209,7 +212,7 @@ fun VerticalScrubTimeline(
                 if (ty in 0f..h) {
                     val isMajor = (tMinor % majorStepMs) == 0L
                     drawLine(
-                        color = if (isMajor) Color(0xFF52525B) else Color(0xFF27272A),
+                        color = if (isMajor) Color(0xFF525252) else Color(0xFF262626),
                         start = Offset(0f, ty),
                         end = Offset(if (isMajor) 14.dp.toPx() else 7.dp.toPx(), ty),
                         strokeWidth = if (isMajor) 1.5f else 1f,
@@ -242,14 +245,14 @@ fun VerticalScrubTimeline(
 
             // Recorded segments along spine
             for (seg in segments) {
-                val sMs = seg.startTime * 1000L
-                val eMs = seg.endTime * 1000L
+                val sMs = seg.startMs
+                val eMs = seg.endMs
                 if (eMs < bottomEpochMs || sMs > topEpochMs) continue
                 val yTop = yOf(eMs).coerceIn(0f, h)
                 val yBot = yOf(sMs).coerceIn(0f, h)
                 if (yBot > yTop) {
                     drawRect(
-                        color = Color(0xFF3F3F46), // zinc-700 continuous footage
+                        color = Color(0xFF404040),
                         topLeft = Offset(spineX - spineW / 2f, yTop),
                         size = Size(spineW, (yBot - yTop).coerceAtLeast(2f)),
                     )
@@ -284,7 +287,7 @@ fun VerticalScrubTimeline(
                     ev.label == "person" -> AlarmRed
                     ev.plate != null -> LiveGreen
                     ev.label in setOf("car", "truck", "motorcycle") -> WarnAmber
-                    else -> Color(0xFFE4E4E7)
+                    else -> Color(0xFFE5E5E5)
                 }
                 val pillH = (yBot - yTop).coerceAtLeast(8.dp.toPx())
                 drawRoundRect(
@@ -299,7 +302,7 @@ fun VerticalScrubTimeline(
             for ((_, evY) in visibleEvents) {
                 if (evY in 0f..h) {
                     drawLine(
-                        color = Color(0xFF3F3F46),
+                        color = Color(0xFF404040),
                         start = Offset(spineX + 5.dp.toPx(), evY),
                         end = Offset(thumbLeftX - 4.dp.toPx(), evY),
                         strokeWidth = 1.5f,
@@ -310,14 +313,14 @@ fun VerticalScrubTimeline(
             // Pinned horizontal playhead line
             val py = h * playheadFrac
             drawLine(
-                color = AccentCyan,
+                color = AlarmRed,
                 start = Offset(0f, py),
                 end = Offset(w, py),
                 strokeWidth = 2.dp.toPx(),
             )
             // Center playhead ring on spine
             drawCircle(
-                color = AccentCyan,
+                color = AlarmRed,
                 radius = 5.5.dp.toPx(),
                 center = Offset(spineX, py),
             )
@@ -401,7 +404,7 @@ fun VerticalScrubTimeline(
                     Text(
                         text = ev.plate ?: ev.label.replaceFirstChar { it.uppercase() },
                         color = Color.White,
-                        fontSize = 8.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -415,19 +418,19 @@ fun VerticalScrubTimeline(
             }
         }
 
-        // 3. Pinned Playhead Timestamp Badge on left (shadcn white badge with dark bold text!)
+        // 3. Pinned Playhead Timestamp Badge on left 
         val badgeOffsetY = (heightPx * playheadFrac).roundToInt() - with(density) { 12.dp.roundToPx() }
         Box(
             modifier = Modifier
                 .offset { IntOffset(with(density) { 6.dp.roundToPx() }, badgeOffsetY.coerceAtLeast(2)) }
                 .clip(RoundedCornerShape(6.dp))
-                .background(AccentCyan)
+                .background(AlarmRed)
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
             Text(
                 text = formatPreciseTime(currentEpochMs, showMillis),
                 color = PrimaryFg,
-                fontSize = 10.5.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
             )
         }
@@ -435,11 +438,11 @@ fun VerticalScrubTimeline(
         // 4. Subtle empty-state helper if no events in this window
         if (events.isEmpty() && segments.isEmpty()) {
             Text(
-                text = "Swipe up to scroll back · or tap Date below",
+                text = "Swipe up to go back in time",
                 color = TextMuted,
-                fontSize = 11.sp,
+                fontSize = 13.sp,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.Center)
                     .padding(bottom = 10.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(PanelDark)

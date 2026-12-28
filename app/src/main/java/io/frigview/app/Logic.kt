@@ -1,0 +1,450 @@
+package io.frigview.app
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.net.URI
+import kotlin.math.max
+import kotlin.math.min
+
+/** Decisions with no Android dependencies, kept apart so plain JVM tests can cover them. */
+
+// ---------------------------------------------------------------- Known people and vehicles
+
+/** Two parked-car boxes must overlap at least this much to count as the same spot. */
+const val PARKED_IOU = 0.60f
+
+/**
+ * Matches an event against the plates, names and parked spots the user marked as known.
+ *
+ * There is deliberately no "looks similar" match: average colours mostly describe the camera's
+ * background, so they silence strangers.
+ */
+fun matchKnownEntity(
+    s: AppSettings,
+    siteId: String,
+    camera: String,
+    isPerson: Boolean,
+    plate: String?,
+    subLabel: String?,
+    description: String?,
+    boxNorm: List<Float>?,
+): KnownEntityMatch? {
+    val nPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotEmpty() }
+    val nSub = subLabel?.let(::normalizePlate)?.takeIf { it.isNotEmpty() }
+    val nDesc = description?.let(::normalizePlate)
+
+    fun plateHit(known: String): Boolean =
+        nPlate != null && (nPlate == known || (known.length >= 4 && nPlate.contains(known)))
+
+    if (!isPerson) {
+        for (ap in s.allowedPlates) {
+            val known = normalizePlate(ap.plate)
+            if (known.isEmpty()) continue
+            val hit = plateHit(known) ||
+                (nSub != null && (nSub == known || nSub == normalizePlate(ap.label))) ||
+                (nDesc != null && known.length >= 4 && nDesc.contains(known))
+            if (hit) return KnownEntityMatch(ap.label.ifBlank { ap.plate }, ap.notifyOnMatch)
+        }
+    }
+
+    val wantedType = if (isPerson) "person" else "vehicle"
+    val candidates = s.allowedCars.filter { it.entityType == wantedType }
+
+    for (entity in candidates) {
+        val known = entity.plate?.let(::normalizePlate).orEmpty()
+        val names = listOfNotNull(entity.subLabel, entity.label).map(::normalizePlate)
+        if ((!isPerson && known.isNotEmpty() && plateHit(known)) || (nSub != null && nSub in names)) {
+            return KnownEntityMatch(entity.label, entity.notifyOnMatch)
+        }
+    }
+
+    if (!isPerson && boxNorm != null) {
+        for (car in candidates) {
+            if (!car.isParked || car.siteId != siteId || car.camera != camera || car.boxNorm == null) continue
+            // Its own plate would have matched above, so a different plate means another car took the spot.
+            if (nPlate != null && !car.plate.isNullOrBlank()) continue
+            if (boxIou(boxNorm, car.boxNorm) >= PARKED_IOU) {
+                return KnownEntityMatch("Parked: ${car.label}", car.notifyOnMatch)
+            }
+        }
+    }
+    return null
+}
+
+fun normalizePlate(s: String): String = s.filter { it.isLetterOrDigit() }.uppercase()
+
+fun boxIou(a: List<Float>, b: List<Float>): Float {
+    if (a.size < 4 || b.size < 4) return 0f
+    val ix1 = max(a[0], b[0])
+    val iy1 = max(a[1], b[1])
+    val ix2 = min(a[0] + a[2], b[0] + b[2])
+    val iy2 = min(a[1] + a[3], b[1] + b[3])
+    val inter = max(0f, ix2 - ix1) * max(0f, iy2 - iy1)
+    val union = max(0f, a[2]) * max(0f, a[3]) + max(0f, b[2]) * max(0f, b[3]) - inter
+    return if (union <= 1e-6f) 0f else inter / union
+}
+
+/** Remembers which events were handled, and notices when Frigate adds a plate or name later. */
+class SeenEvents(private val capacity: Int = 1000) {
+    private class Entry(var fingerprint: String, var judged: Boolean = false)
+
+    private val entries = object : LinkedHashMap<String, Entry>() {
+        override fun removeEldestEntry(eldest: Map.Entry<String, Entry>) = size > capacity
+    }
+
+    /** True for a new event, or for one already judged whose plate or name has changed since. */
+    @Synchronized
+    fun needsLook(key: String, plate: String?, subLabel: String?): Boolean {
+        val fingerprint = "${plate.orEmpty()}|${subLabel.orEmpty()}"
+        val old = entries[key]
+        if (old == null) {
+            entries[key] = Entry(fingerprint)
+            return true
+        }
+        if (old.fingerprint == fingerprint) return false
+        old.fingerprint = fingerprint
+        return old.judged
+    }
+
+    @Synchronized
+    fun isJudged(key: String): Boolean = entries[key]?.judged == true
+
+    /** Call once an event has passed the user's filters. Muted events never come back later. */
+    @Synchronized
+    fun markJudged(key: String) {
+        entries[key]?.judged = true
+    }
+}
+
+// ---------------------------------------------------------------- Live activity
+
+/** Which objects are moving on each camera, from Frigate's snapshot and its running events. */
+class ActivityTracker {
+    private data class Obj(val label: String, val moving: Boolean)
+
+    private val cameras = mutableMapOf<String, MutableMap<String, Obj>>()
+
+    @Synchronized
+    fun snapshot(objects: Map<String, List<Triple<String, String, Boolean>>>) {
+        cameras.clear()
+        for ((cam, list) in objects) {
+            cameras[cam] = list.associateTo(mutableMapOf()) { (id, label, stationary) -> id to Obj(clean(label), !stationary) }
+        }
+    }
+
+    @Synchronized
+    fun event(type: String, camera: String, id: String, label: String, stationary: Boolean) {
+        val objs = cameras.getOrPut(camera) { mutableMapOf() }
+        if (type == "end") objs.remove(id) else objs[id] = Obj(clean(label), !stationary)
+    }
+
+    @Synchronized
+    fun moving(): Map<String, List<String>> = cameras
+        .mapValues { (_, objs) -> objs.values.filter { it.moving }.map { it.label }.distinct() }
+        .filterValues { it.isNotEmpty() }
+
+    private fun clean(label: String) = label.removeSuffix("-verified")
+}
+
+// ---------------------------------------------------------------- Streams
+
+/**
+ * Picks the low and full quality stream names for a camera.
+ *
+ * [live] is the camera's `live.streams` map and [known] is every stream go2rtc serves. Frigate often
+ * lists only the sub stream under `live`, so the main one is worked out from the go2rtc names.
+ */
+fun pickStreams(camId: String, live: Map<String, String>, known: Set<String>): Pair<String, String> {
+    fun isSub(name: String) = name.endsWith("_sub", ignoreCase = true) || name.endsWith("-sub", ignoreCase = true)
+    fun named(key: String) = live.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+    fun exists(name: String) = known.isEmpty() || name in known
+
+    val sub = named("Sub")
+        ?: live.values.firstOrNull(::isSub)
+        ?: live.values.firstOrNull()
+        ?: listOf("${camId}_sub", camId, "${camId}_main").firstOrNull { it in known }
+        ?: "${camId}_sub"
+
+    val stem = if (isSub(sub)) sub.dropLast(4) else sub
+    val main = named("Main")
+        ?: live.values.firstOrNull { !isSub(it) && exists(it) }
+        ?: listOf("${stem}_main", "${camId}_main", stem, camId).firstOrNull { it in known }
+        ?: if (known.isEmpty()) camId else sub
+    return sub to main
+}
+
+// ---------------------------------------------------------------- Playback time
+
+/** Trims recordings to the window that was asked for, as Frigate does when it builds the video. */
+fun clipSegments(raw: List<Pair<Double, Double>>, windowStartSec: Long, windowEndSec: Long): List<RecordingSegment> {
+    val lo = windowStartSec * 1000L
+    val hi = windowEndSec * 1000L
+    return raw.sortedBy { it.first }.mapNotNull { (s, e) ->
+        val startMs = (s * 1000).toLong()
+        val clippedStart = startMs.coerceAtLeast(lo)
+        val clippedEnd = (e * 1000).toLong().coerceAtMost(hi)
+        if (clippedEnd <= clippedStart) null
+        else RecordingSegment(clippedStart, clippedEnd, trimmedMs = clippedStart - startMs)
+    }
+}
+
+/**
+ * Frigate starts the first clip on the keyframe before the window, so the video can run slightly
+ * longer than the window. Gives that extra back to the first segment.
+ */
+private fun alignToVideo(segments: List<RecordingSegment>, vodDurationMs: Long): List<RecordingSegment> {
+    val first = segments.firstOrNull() ?: return segments
+    if (vodDurationMs <= 0L || first.trimmedMs <= 0L) return segments
+    val extra = (vodDurationMs - segments.sumOf { it.endMs - it.startMs }).coerceIn(0L, first.trimmedMs)
+    return if (extra == 0L) segments else listOf(first.copy(startMs = first.startMs - extra)) + segments.drop(1)
+}
+
+fun epochMsToVodMs(epochMs: Long, windowStartSec: Long, segments: List<RecordingSegment>, vodDurationMs: Long): Long {
+    if (segments.isEmpty()) {
+        val raw = (epochMs - windowStartSec * 1000L).coerceAtLeast(0L)
+        return if (vodDurationMs > 0L) raw.coerceAtMost(vodDurationMs) else raw
+    }
+    var accMs = 0L
+    for (seg in alignToVideo(segments, vodDurationMs)) {
+        if (epochMs <= seg.startMs) return accMs
+        if (epochMs <= seg.endMs) return accMs + (epochMs - seg.startMs)
+        accMs += seg.endMs - seg.startMs
+    }
+    return if (vodDurationMs > 0L) accMs.coerceAtMost(vodDurationMs) else accMs
+}
+
+fun vodMsToEpochMs(vodMs: Long, windowStartSec: Long, segments: List<RecordingSegment>, vodDurationMs: Long): Long {
+    if (segments.isEmpty()) return windowStartSec * 1000L + vodMs.coerceAtLeast(0L)
+    var remaining = vodMs.coerceAtLeast(0L)
+    for (seg in alignToVideo(segments, vodDurationMs)) {
+        val dur = seg.endMs - seg.startMs
+        // Where two clips meet, it is the start of the next one, matching epochMsToVodMs.
+        if (remaining < dur) return seg.startMs + remaining
+        remaining -= dur
+    }
+    return segments.last().endMs
+}
+
+/**
+ * True where there is nothing to play. Just before a clip counts as the clip, and so do the last two
+ * minutes, which Frigate may not have written down yet.
+ */
+fun inRecordingGap(ms: Long, segments: List<RecordingSegment>, nowMs: Long): Boolean =
+    nowMs - ms > 120_000L && segments.none { ms in it.startMs - 5000L..it.endMs + 2000L }
+
+/**
+ * Judged by when something started, so what happened during the silence doesn't all arrive once it ends.
+ * [camKey] is "site:camera".
+ */
+fun NotificationPrefs.silenced(camKey: String, startSec: Double): Boolean =
+    startSec < maxOf(snoozeUntilEpochSec, snoozedCameras[camKey] ?: 0L)
+
+/** Zero minutes ends the silence now. */
+fun NotificationPrefs.silence(camKey: String, minutes: Int, nowSec: Long): NotificationPrefs =
+    copy(snoozedCameras = snoozedCameras + (camKey to nowSec + minutes * 60L))
+
+/** The picture inside a single WebP file, header included, without the file around it. */
+fun webpPicture(file: ByteArray): ByteArray? {
+    var at = 12
+    while (at + 8 <= file.size) {
+        val size = (0..3).sumOf { (file[at + 4 + it].toInt() and 0xFF) shl (8 * it) }
+        val end = at + 8 + size + (size and 1)
+        if (size < 0 || end > file.size) return null
+        if (String(file, at, 4, Charsets.US_ASCII) == "VP8 ") return file.copyOfRange(at, end)
+        at = end
+    }
+    return null
+}
+
+/** Android can only write WebP stills. The moving kind is the same pictures in a small wrapper. Loops for ever. */
+fun animatedWebp(pictures: List<ByteArray>, width: Int, height: Int, frameMs: Int): ByteArray {
+    fun le(value: Int, bytes: Int) = ByteArray(bytes) { (value shr (8 * it)).toByte() }
+    fun chunk(name: String, data: ByteArray) = name.toByteArray(Charsets.US_ASCII) + le(data.size, 4) + data + ByteArray(data.size and 1)
+    val size = le(width - 1, 3) + le(height - 1, 3)
+    val out = java.io.ByteArrayOutputStream()
+    out.write("WEBP".toByteArray(Charsets.US_ASCII))
+    out.write(chunk("VP8X", byteArrayOf(2, 0, 0, 0) + size))
+    out.write(chunk("ANIM", ByteArray(6)))
+    // Placed at 0,0, each drawn over the last.
+    pictures.forEach { out.write(chunk("ANMF", ByteArray(6) + size + le(frameMs, 3) + byteArrayOf(2) + it)) }
+    return chunk("RIFF", out.toByteArray())
+}
+
+val SILENCE_CHOICES = listOf(15 to "15 min", 60 to "1 hour", 480 to "8 hours")
+
+/** Stepping into a gap: back lands near the end of the clip before it, forward on the next clip. */
+fun stepOverGap(fromMs: Long, toMs: Long, segments: List<RecordingSegment>): Long {
+    if (segments.any { toMs in it.startMs until it.endMs }) return toMs
+    return if (toMs < fromMs) segments.lastOrNull { it.endMs <= toMs }?.let { maxOf(it.startMs, it.endMs - 3000L) } ?: toMs
+    else segments.firstOrNull { it.startMs >= toMs }?.startMs ?: toMs
+}
+
+// ---------------------------------------------------------------- Connections and secrets
+
+/** True for addresses that only exist on a private network, where self-signed certificates are normal. */
+fun isLanHost(host: String?): Boolean {
+    val h = host?.trim('[', ']')?.lowercase().orEmpty()
+    if (h.isEmpty()) return false
+    if (':' in h) return h == "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")
+    val parts = h.split('.')
+    val ip = parts.mapNotNull { it.toIntOrNull()?.takeIf { n -> n in 0..255 } }
+    if (parts.size == 4 && ip.size == 4) {
+        return ip[0] == 10 || ip[0] == 127 ||
+            (ip[0] == 172 && ip[1] in 16..31) ||
+            (ip[0] == 192 && ip[1] == 168) ||
+            (ip[0] == 169 && ip[1] == 254) ||
+            (ip[0] == 100 && ip[1] in 64..127)
+    }
+    return parts.size == 1 || listOf(".local", ".lan", ".home", ".internal", ".home.arpa").any { h.endsWith(it) }
+}
+
+fun hostOf(url: String): String? = runCatching { URI(url.trim()).host?.lowercase() }.getOrNull()
+
+private val URL_LOGIN = Regex("(?<=://)[^/@]+@")
+
+/** The same connection without anything that lets someone log in. */
+fun SiteConfig.withoutSecrets(): SiteConfig = copy(
+    baseUrl = baseUrl.replace(URL_LOGIN, ""),
+    externalUrl = externalUrl.replace(URL_LOGIN, ""),
+    rtspBaseUrl = rtspBaseUrl.replace(URL_LOGIN, ""),
+    haUrl = haUrl.replace(URL_LOGIN, ""),
+    haExternalUrl = haExternalUrl.replace(URL_LOGIN, ""),
+    password = "",
+    cameraPasswords = cameraPasswords.mapValues { "" },
+    proxyBasicPass = "",
+    haToken = "",
+    customHeaders = customHeaders.map { it.copy(value = "") },
+    haCustomHeaders = haCustomHeaders.map { it.copy(value = "") },
+)
+
+/**
+ * Importing a config that was shared without logins keeps the logins already on this phone, but only
+ * while the addresses are unchanged. Otherwise a shared config could send them to another server.
+ */
+fun SiteConfig.keepingSecretsOf(old: SiteConfig?): SiteConfig {
+    if (old == null) return this
+    fun same(a: String, b: String) = a.replace(URL_LOGIN, "").trim().trimEnd('/') == b.replace(URL_LOGIN, "").trim().trimEnd('/')
+    fun headers(new: List<CustomHeader>, had: List<CustomHeader>) = new.map { h ->
+        if (h.value.isNotBlank()) h else h.copy(value = had.firstOrNull { it.key.equals(h.key, ignoreCase = true) }?.value.orEmpty())
+    }
+    var out = this
+    if (same(baseUrl, old.baseUrl) && same(externalUrl, old.externalUrl)) {
+        out = out.copy(
+            baseUrl = if ('@' in baseUrl) baseUrl else old.baseUrl,
+            externalUrl = if ('@' in externalUrl) externalUrl else old.externalUrl,
+            password = password.ifBlank { old.password },
+            cameraPasswords = cameraPasswords.mapValues { (name, value) -> value.ifBlank { old.cameraPasswords[name].orEmpty() } },
+            proxyBasicPass = proxyBasicPass.ifBlank { old.proxyBasicPass },
+            customHeaders = headers(customHeaders, old.customHeaders),
+            clientCertPath = clientCertPath.ifBlank { old.clientCertPath },
+            clientCertPassword = clientCertPassword.ifBlank { old.clientCertPassword },
+        )
+    }
+    if (same(rtspBaseUrl, old.rtspBaseUrl) && '@' !in rtspBaseUrl) out = out.copy(rtspBaseUrl = old.rtspBaseUrl)
+    if (same(haUrl, old.haUrl) && same(haExternalUrl, old.haExternalUrl)) {
+        out = out.copy(
+            haToken = haToken.ifBlank { old.haToken },
+            haCustomHeaders = headers(haCustomHeaders, old.haCustomHeaders),
+        )
+    }
+    return out
+}
+
+/**
+ * XGView, the older sister app, has one fixed work site and one fixed home site. This turns its
+ * exported settings into FrigView's list of sites. Anything else is returned as it came.
+ *
+ * XGView had the work door, alarm, indoor lights and speech script built in, so its export does not
+ * mention them. Anything else it leaves out had XGView's default, which is not always FrigView's.
+ */
+fun xgViewToFrigView(root: JsonObject): JsonObject {
+    if ("sites" in root || ("workSite" !in root && "homeSite" !in root)) return root
+    val alerts = root["notifPrefs"] as? JsonObject
+    val builtIn = mapOf(
+        "lockEntity" to "lock.front_door",
+        "alarmPanelEntity" to "alarm_control_panel.alarmo",
+        "indoorLightsEntity" to "input_boolean.indoor_floodlights",
+        "ttsScriptEntity" to "script.camera_tts",
+    )
+    val defaults = mapOf(
+        "allowSelfSignedTls" to JsonPrimitive(true),
+        "alarmsEntity" to JsonPrimitive("input_boolean.outside_camera_siren_switch"),
+        "floodlightsEntity" to JsonPrimitive("input_boolean.outdoor_floodlights"),
+    )
+    val sites = listOf("workSite" to "workEnabled", "homeSite" to "homeEnabled").mapNotNull { (key, alertKey) ->
+        val site = root[key] as? JsonObject ?: return@mapNotNull null
+        val extra = if (key == "workSite") builtIn.mapValues { JsonPrimitive(it.value) } else emptyMap()
+        JsonObject(defaults + site + extra + mapOf("notificationsEnabled" to (alerts?.get(alertKey) ?: JsonPrimitive(true))))
+    }
+    return JsonObject(root + mapOf("sites" to JsonArray(sites)) + listOfNotNull(root["activeSite"]?.let { "activeSiteId" to it }))
+}
+
+/**
+ * A file with only camera passwords: {"server": "Work", "cameraPasswords": {"FRIGATE_CAM_PASS": "..."}}.
+ * Frigate never hands these out itself. Null if [root] is something else.
+ */
+fun withCameraPasswords(sites: List<SiteConfig>, root: JsonObject): List<SiteConfig>? {
+    if ("sites" in root) return null
+    val passwords = (root["cameraPasswords"] as? JsonObject)?.mapValues { (it.value as? JsonPrimitive)?.content.orEmpty() } ?: return null
+    val server = (root["server"] as? JsonPrimitive)?.content.orEmpty().trim()
+    if (sites.none { it.name.equals(server, ignoreCase = true) }) return null
+    return sites.map { if (it.name.equals(server, ignoreCase = true)) it.copy(cameraPasswords = it.cameraPasswords + passwords) else it }
+}
+
+const val SETTINGS_VERSION = 1
+
+/** Brings settings saved by an older version up to date. */
+fun migrateSettings(s: AppSettings): AppSettings {
+    if (s.settingsVersion >= SETTINGS_VERSION) return s
+    return s.copy(
+        settingsVersion = SETTINGS_VERSION,
+        // This used to default to on for everyone. Keep it only where a home address uses https.
+        sites = s.sites.map { site ->
+            val needsIt = listOf(site.baseUrl, site.haUrl).any { it.trim().startsWith("https", ignoreCase = true) && isLanHost(hostOf(it)) }
+            site.copy(allowSelfSignedTls = site.allowSelfSignedTls && needsIt)
+        },
+        // Marking a car as known used to silence every later car in that spot.
+        allowedCars = s.allowedCars.map { if (it.id.startsWith("known-")) it.copy(isParked = false) else it },
+    )
+}
+
+private val CAMERA_URL = Regex("""rtsp://([^:/@\s"']+):([^\s"'/]+)@([^:/\s"']+)""")
+private val SECRET_NAME = Regex("""\{(FRIGATE_\w+)\}""")
+
+/** Finds the login for the camera at [address] in Frigate's own config, which may only name the password. */
+fun cameraLoginFrom(rawConfig: String, address: String, passwords: Map<String, String>): CameraLogin? {
+    val (_, user, password) = CAMERA_URL.findAll(rawConfig).firstOrNull { it.groupValues[3] == address }?.groupValues ?: return null
+    fun fill(s: String) = SECRET_NAME.replace(s) { m ->
+        passwords[m.groupValues[1]]?.ifBlank { null } ?: throw TalkRefused("add ${m.groupValues[1]} under this server in Settings")
+    }
+    // A plus sign is a plain character here, not a space.
+    fun decode(s: String) = if (SECRET_NAME.containsMatchIn(s)) fill(s) else java.net.URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+    return CameraLogin(decode(user), decode(password))
+}
+
+/** The password names Frigate's config uses for its cameras. */
+fun cameraPasswordNames(rawConfig: String): List<String> =
+    CAMERA_URL.findAll(rawConfig).flatMap { SECRET_NAME.findAll(it.groupValues[2]) }.map { it.groupValues[1] }.distinct().toList()
+
+private val STREAM_URL = Regex("""(rtsp|http)s?://[^\s#"']+""")
+
+/** The camera behind a go2rtc stream, following streams that only point at another stream. */
+fun cameraAddress(stream: String, sources: Map<String, List<String>>, depth: Int = 0): String {
+    for (source in sources[stream].orEmpty()) {
+        // The address can sit inside an ffmpeg command.
+        val url = STREAM_URL.find(source)?.value ?: continue
+        val host = hostOf(url) ?: continue
+        if (host != "127.0.0.1" && host != "localhost") return host
+        val next = url.substringBefore('?').substringAfterLast('/')
+        if (depth < 3) cameraAddress(next, sources, depth + 1).let { if (it.isNotEmpty()) return it }
+    }
+    return ""
+}
+
+/** Null means unknown: jammed, moving, offline and unreachable are not "unlocked". */
+fun lockStateOf(haState: String?): Boolean? = when (haState) {
+    "locked" -> true
+    "unlocked" -> false
+    else -> null
+}

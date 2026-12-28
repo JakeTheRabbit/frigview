@@ -3,9 +3,9 @@
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#131720"
+    android:background="@drawable/widget_card"
     android:orientation="vertical"
-    android:padding="10dp">
+    android:padding="12dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -19,7 +19,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="FrigView"
-            android:textColor="#38BDF8"
+            android:textColor="#FAFAFA"
             android:textSize="13sp"
             android:textStyle="bold" />
 
@@ -27,11 +27,11 @@
             android:id="@+id/widget_alerts"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="#33EF4444"
+            android:background="@drawable/widget_badge"
             android:paddingHorizontal="6dp"
             android:paddingVertical="2dp"
-            android:text="0 Alerts"
-            android:textColor="#E8F1FA"
+            android:text="No alerts"
+            android:textColor="#FAFAFA"
             android:textSize="11sp"
             android:textStyle="bold" />
     </LinearLayout>
@@ -42,7 +42,7 @@
         android:layout_height="0dp"
         android:layout_marginTop="6dp"
         android:layout_weight="1"
-        android:background="#0A0C10"
+        android:background="#262626"
         android:scaleType="centerCrop" />
 
     <LinearLayout
@@ -58,7 +58,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="Tap to configure"
-            android:textColor="#94A3B8"
+            android:textColor="#A1A1A1"
             android:textSize="11sp" />
 
         <TextView
@@ -67,8 +67,8 @@
             android:layout_height="wrap_content"
             android:paddingHorizontal="8dp"
             android:paddingVertical="2dp"
-            android:text="↻ Refresh"
-            android:textColor="#38BDF8"
+            android:text="Refresh"
+            android:textColor="#FAFAFA"
             android:textSize="11sp"
             android:textStyle="bold" />
     </LinearLayout>

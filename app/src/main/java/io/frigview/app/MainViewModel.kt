@@ -1,19 +1,23 @@
 package io.frigview.app
 
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import java.io.File
 
@@ -26,6 +30,7 @@ data class ScrubTarget(
 data class FullScreenTarget(
     val siteId: String,
     val camera: String,
+    val talk: Boolean = false,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -61,12 +66,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _siteStats = MutableStateFlow<Map<String, FrigateStats>>(emptyMap())
     val siteStats: StateFlow<Map<String, FrigateStats>> = _siteStats.asStateFlow()
 
-    private var activitySockets = mutableMapOf<String, WebSocket>()
+    /** "siteId:camera" to the feature switches Frigate reports. A missing feature means unknown. */
+    private val _cameraFeatures = MutableStateFlow<Map<String, Map<String, Boolean>>>(emptyMap())
+    val cameraFeatures: StateFlow<Map<String, Map<String, Boolean>>> = _cameraFeatures.asStateFlow()
+
+    private val activitySockets = mutableMapOf<String, WebSocket>()
+    private var connectJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
         registerNetworkWatcher()
-        refreshAllSites()
+        refreshAllSites(reconnect = false)
         connectActivitySockets()
 
         viewModelScope.launch {
@@ -85,11 +95,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun registerNetworkWatcher() {
         val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        // Android reports the network you are already on right away; only a later one means reconnecting.
+        var alreadyOn = cm.activeNetwork
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                val known = network == alreadyOn
+                alreadyOn = null
+                if (known) return
                 viewModelScope.launch {
                     delay(800)
-                    _reconnectEpoch.value += 1
                     refreshAllSites()
                     connectActivitySockets()
                 }
@@ -100,19 +114,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun connectActivitySockets() {
-        viewModelScope.launch {
-            activitySockets.values.forEach { it.close(1000, "reconnect") }
+        connectJob?.cancel()
+        connectJob = viewModelScope.launch {
+            val old = activitySockets.values.toList()
             activitySockets.clear()
-            for (site in settings.value.sites) {
-                if (!site.hasAnyUrl()) continue
-                FrigateApi.resolveActiveBase(site)
-                FrigateApi.ensureLogin(site)
-                val ws = FrigateApi.watchCameraActivity(site) { map ->
-                    _activeMotion.value = _activeMotion.value + (site.id to map)
-                }
-                if (ws != null) activitySockets[site.id] = ws
-            }
+            old.forEach { it.close(1000, "reconnect") }
+            settings.value.sites.forEach { connectSocket(it) }
         }
+    }
+
+    private suspend fun connectSocket(site: SiteConfig) {
+        if (!site.hasAnyUrl()) return
+        FrigateApi.resolveActiveBase(site)
+        FrigateApi.ensureLogin(site)
+        var mine: WebSocket? = null
+        mine = FrigateApi.openLiveSocket(
+            site = site,
+            onActivity = { map -> _activeMotion.update { it + (site.id to map) } },
+            onFeature = { cam, feature, on -> setFeature(site.id, cam, feature, on) },
+            onClosed = {
+                viewModelScope.launch {
+                    // Skip sockets that were replaced on purpose.
+                    if (mine == null || activitySockets[site.id] !== mine) return@launch
+                    activitySockets.remove(site.id)
+                    _activeMotion.update { it - site.id }
+                    delay(5000)
+                    val current = settings.value.siteById(site.id)
+                    if (current != null && site.id !in activitySockets) connectSocket(current)
+                }
+            },
+        )
+        if (mine != null) activitySockets[site.id] = mine
+    }
+
+    private fun setFeature(siteId: String, camera: String, feature: String, on: Boolean) {
+        val key = "$siteId:$camera"
+        _cameraFeatures.update { it + (key to (it[key].orEmpty() + (feature to on))) }
     }
 
     override fun onCleared() {
@@ -150,12 +187,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SettingsRepository.update { s ->
             s.copy(sites = s.sites + newSite, activeSiteId = id)
         }
-        showToast("Added instance \"$cleanName\"")
+        showToast("Added $cleanName")
     }
 
     fun removeSite(siteId: String) {
         if (settings.value.sites.size <= 1) {
-            showToast("Keep at least one Frigate instance")
+            showToast("Keep at least one Frigate server")
             return
         }
         activitySockets.remove(siteId)?.close(1000, "removed")
@@ -164,7 +201,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val nextActive = if (s.activeSiteId == siteId) remaining.first().id else s.activeSiteId
             s.copy(sites = remaining, activeSiteId = nextActive)
         }
-        showToast("Removed Frigate instance")
+        showToast("Server removed")
     }
 
     fun updateSiteConfig(site: SiteConfig) {
@@ -185,16 +222,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleAutoBringToTop() {
         SettingsRepository.update { it.copy(autoBringActiveToTop = !it.autoBringActiveToTop) }
-        showToast(if (settings.value.autoBringActiveToTop) "Active cameras float to top" else "Fixed camera order")
+        showToast(if (settings.value.autoBringActiveToTop) "Busy cameras move to the top" else "Fixed camera order")
     }
 
     fun setSecurityMode(mode: SecurityMode) {
         SettingsRepository.update { it.copy(securityMode = mode) }
-        showToast(if (mode == SecurityMode.NIGHT) "Night Mode ARMED" else "Day Mode active")
+        showToast(if (mode == SecurityMode.NIGHT) "Night mode on" else "Day mode on")
     }
 
-    fun openFullScreen(siteId: String, camera: String) {
-        _fullScreenTarget.value = FullScreenTarget(siteId, camera)
+    fun openFullScreen(siteId: String, camera: String, talk: Boolean = false) {
+        _fullScreenTarget.value = FullScreenTarget(siteId, camera, talk)
     }
 
     fun closeFullScreen() {
@@ -213,13 +250,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _scrubTarget.value = null
     }
 
-    fun refreshAllSites() {
+    fun refreshAllSites(reconnect: Boolean = true) {
+        if (reconnect) _reconnectEpoch.value += 1
         viewModelScope.launch {
             for (site in settings.value.sites) {
                 refreshSite(site.id)
                 pollHaForSite(site.id)
             }
-            _reconnectEpoch.value += 1
         }
     }
 
@@ -234,6 +271,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _siteOnline.value = _siteOnline.value + (siteId to cams.isNotEmpty())
         if (cams.isNotEmpty()) {
             _cameras.value = _cameras.value + (siteId to cams)
+            // The config is only a starting point. Once the live socket has reported a switch, it knows better.
+            for (cam in cams) {
+                val known = _cameraFeatures.value["$siteId:${cam.id}"].orEmpty()
+                cam.features.forEach { (feature, on) -> if (feature !in known) setFeature(siteId, cam.id, feature, on) }
+            }
         }
         refreshEventsForSite(siteId)
         refreshStats(siteId)
@@ -262,79 +304,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val alarms = if (cfg.alarmsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.alarmsEntity) else null
         val flood = if (cfg.floodlightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.floodlightsEntity) else null
         val indoor = if (cfg.indoorLightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.indoorLightsEntity) else null
-        val lock = if (cfg.lockEntity.isNotBlank()) HomeAssistantApi.getState(cfg, cfg.lockEntity)?.let { it == "locked" } else null
+        val lock = if (cfg.lockEntity.isNotBlank()) lockStateOf(HomeAssistantApi.getState(cfg, cfg.lockEntity)) else null
         val panel = if (cfg.alarmPanelEntity.isNotBlank()) HomeAssistantApi.getState(cfg, cfg.alarmPanelEntity) else null
 
-        val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
-        _haState.value = _haState.value + (
-            siteId to cur.copy(
+        updateHa(siteId) { cur ->
+            cur.copy(
                 connected = alarms != null || flood != null || indoor != null || lock != null || panel != null,
                 alarmsOn = alarms ?: cur.alarmsOn,
                 floodlightsOn = flood ?: cur.floodlightsOn,
                 indoorLightsOn = indoor ?: cur.indoorLightsOn,
-                lockLocked = lock ?: cur.lockLocked,
+                lockLocked = lock, // an old answer is not good enough for a door
                 alarmPanelState = panel ?: cur.alarmPanelState,
             )
-        )
+        }
     }
 
-    fun toggleAlarms(siteId: String) {
+    private fun updateHa(siteId: String, change: (HaSecuritySnapshot) -> HaSecuritySnapshot) {
+        _haState.update { it + (siteId to change(it[siteId] ?: HaSecuritySnapshot())) }
+    }
+
+    fun toggleAlarms(siteId: String) = toggleHaSwitch(siteId, "Siren", { it.alarmsEntity }) { s, on -> s.copy(alarmsOn = on) }
+
+    fun toggleFloodlights(siteId: String) = toggleHaSwitch(siteId, "Floodlights", { it.floodlightsEntity }) { s, on -> s.copy(floodlightsOn = on) }
+
+    fun toggleIndoorLights(siteId: String) = toggleHaSwitch(siteId, "Indoor lights", { it.indoorLightsEntity }) { s, on -> s.copy(indoorLightsOn = on) }
+
+    /** Reads the real state first, so a switch we have lost track of is never flipped the wrong way. */
+    private fun toggleHaSwitch(
+        siteId: String,
+        name: String,
+        entity: (SiteConfig) -> String,
+        apply: (HaSecuritySnapshot, Boolean) -> HaSecuritySnapshot,
+    ) {
         val cfg = SettingsRepository.siteConfig(siteId)
-        val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
-        val next = !cur.alarmsOn
-        _haState.value = _haState.value + (siteId to cur.copy(busy = true))
+        updateHa(siteId) { it.copy(busy = true) }
         viewModelScope.launch {
-            val res = HomeAssistantApi.setToggleEntity(cfg, cfg.alarmsEntity, next)
-            if (res.isSuccess) {
-                _haState.value = _haState.value + (siteId to cur.copy(alarmsOn = next, busy = false, connected = true))
-                showToast(if (next) "Alarms ON" else "Alarms OFF")
-            } else {
-                _haState.value = _haState.value + (siteId to cur.copy(busy = false))
-                showToast("HA error: ${res.exceptionOrNull()?.message ?: "failed"}")
+            val now = HomeAssistantApi.getBoolean(cfg, entity(cfg))
+            if (now == null) {
+                updateHa(siteId) { it.copy(busy = false) }
+                showToast("Can't reach Home Assistant. Nothing was changed.")
+                return@launch
             }
+            val res = HomeAssistantApi.setToggleEntity(cfg, entity(cfg), !now)
+            updateHa(siteId) { apply(it, if (res.isSuccess) !now else now).copy(busy = false) }
+            showToast(if (res.isSuccess) "$name ${if (now) "off" else "on"}" else "$name didn't change: ${res.exceptionOrNull()?.message ?: "failed"}")
         }
     }
 
-    fun toggleFloodlights(siteId: String) {
+    /** Always an explicit lock or unlock, never "the opposite of what we think it is". */
+    fun setLock(siteId: String, lock: Boolean) {
         val cfg = SettingsRepository.siteConfig(siteId)
-        val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
-        val next = !cur.floodlightsOn
-        _haState.value = _haState.value + (siteId to cur.copy(busy = true))
+        updateHa(siteId) { it.copy(busy = true) }
         viewModelScope.launch {
-            val res = HomeAssistantApi.setToggleEntity(cfg, cfg.floodlightsEntity, next)
-            if (res.isSuccess) {
-                _haState.value = _haState.value + (siteId to cur.copy(floodlightsOn = next, busy = false, connected = true))
-                showToast(if (next) "Floodlights ON" else "Floodlights OFF")
-            } else {
-                _haState.value = _haState.value + (siteId to cur.copy(busy = false))
-                showToast("HA error: ${res.exceptionOrNull()?.message ?: "failed"}")
-            }
-        }
-    }
-
-    fun toggleIndoorLights(siteId: String) {
-        val cfg = SettingsRepository.siteConfig(siteId)
-        val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
-        val next = !cur.indoorLightsOn
-        viewModelScope.launch {
-            val res = HomeAssistantApi.setToggleEntity(cfg, cfg.indoorLightsEntity, next)
-            if (res.isSuccess) {
-                _haState.value = _haState.value + (siteId to cur.copy(indoorLightsOn = next))
-                showToast(if (next) "Indoor lights ON" else "Indoor lights OFF")
-            } else showToast("HA indoor lights failed")
-        }
-    }
-
-    fun toggleLock(siteId: String) {
-        val cfg = SettingsRepository.siteConfig(siteId)
-        val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
-        val nextLock = !(cur.lockLocked ?: true)
-        viewModelScope.launch {
-            val res = HomeAssistantApi.setLock(cfg, cfg.lockEntity, nextLock)
-            if (res.isSuccess) {
-                _haState.value = _haState.value + (siteId to cur.copy(lockLocked = nextLock))
-                showToast(if (nextLock) "Locked" else "Unlocked")
-            } else showToast("HA lock toggle failed")
+            val res = HomeAssistantApi.setLock(cfg, cfg.lockEntity, lock)
+            // The lock itself takes a moment. Show unknown until Home Assistant reports the result.
+            updateHa(siteId) { it.copy(busy = false, lockLocked = if (res.isSuccess) null else it.lockLocked) }
+            showToast(if (res.isSuccess) (if (lock) "Locking the door" else "Unlocking the door") else "The door didn't respond")
+            delay(1500)
+            pollHaForSite(siteId)
         }
     }
 
@@ -348,129 +375,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissAlert(id: String) {
         SettingsRepository.update { s -> s.copy(pendingAlerts = s.pendingAlerts.filterNot { it.id == id }) }
+        val nm = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(id.hashCode())
     }
 
-    fun dismissAllAlerts() {
-        SettingsRepository.update { it.copy(pendingAlerts = emptyList()) }
+    fun dismissAllAlerts(siteId: String? = null) {
+        val toClear = settings.value.pendingAlerts.filter { siteId == null || it.siteId == siteId }
+        SettingsRepository.update { s ->
+            s.copy(pendingAlerts = if (siteId == null) emptyList() else s.pendingAlerts.filterNot { it.siteId == siteId })
+        }
+        val nm = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        toClear.forEach { nm.cancel(it.id.hashCode()) }
     }
 
-    fun allowCarFromAlert(alert: PendingAlert) {
-        markKnownFromAlert(
-            alert = alert,
-            label = alert.plate ?: "Allowed (${friendlyCameraName(alert.camera)})",
-            plate = alert.plate,
-            notifyNextTime = false,
-        )
-    }
-
-    fun markKnownFromAlert(
-        alert: PendingAlert,
-        label: String,
-        plate: String?,
-        notifyNextTime: Boolean,
-    ) {
+    fun markKnownFromAlert(alert: PendingAlert, label: String, plate: String?, notifyNextTime: Boolean, ignoreSpot: Boolean) {
         viewModelScope.launch {
-            val cleanPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotBlank() }
-            if (!alert.isPerson && cleanPlate != null) {
-                SettingsRepository.update { s ->
-                    val filtered = s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate }
-                    s.copy(allowedPlates = filtered + AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime))
-                }
-            }
-            val id = "known-${System.currentTimeMillis()}"
-            var savedPath = ""
-            var sig: List<Float>? = null
-            alert.thumbPath?.let { path ->
-                val f = File(path)
-                if (f.exists()) {
-                    val bytes = f.readBytes()
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
-                        sig = computeBitmapSignature(bmp)
-                        bmp.recycle()
-                    }
-                    val dest = File(SettingsRepository.allowedCarsDir(), "$id.jpg")
-                    dest.writeBytes(bytes)
-                    savedPath = dest.absolutePath
-                }
-            }
-            val entry = AllowedCar(
-                id = id,
-                label = label,
-                siteId = alert.siteId,
-                camera = alert.camera,
-                isParked = !alert.isPerson && alert.boxNorm != null,
-                imagePath = savedPath,
-                boxNorm = alert.boxNorm,
-                signature = sig,
-                entityType = if (alert.isPerson) "person" else "vehicle",
-                plate = cleanPlate,
-                subLabel = label,
-                notifyOnMatch = notifyNextTime,
-            )
-            SettingsRepository.update { s ->
-                s.copy(
-                    allowedCars = s.allowedCars + entry,
-                    pendingAlerts = s.pendingAlerts.filterNot { it.id == alert.id },
-                )
-            }
-            // Also teach Frigate the sub-label if we have an eventId
+            val photo = alert.thumbPath?.let(::File)?.takeIf { it.exists() }?.readBytes()
+            saveKnown(alert.siteId, alert.camera, alert.isPerson, alert.boxNorm, photo, label, plate, notifyNextTime, ignoreSpot)
+            dismissAlert(alert.id)
             if (!alert.eventId.isNullOrBlank()) {
-                val site = SettingsRepository.siteConfig(alert.siteId)
-                FrigateApi.setEventSubLabel(site, alert.eventId, label)
+                FrigateApi.setEventSubLabel(SettingsRepository.siteConfig(alert.siteId), alert.eventId, label)
             }
-            val modeText = if (notifyNextTime) "will notify as \"$label\"" else "muted for future alerts"
-            showToast("Marked known: $label ($modeText)")
         }
     }
 
-    fun markKnownFromEvent(
-        ev: FrigateEvent,
-        label: String,
-        plate: String?,
-        notifyNextTime: Boolean,
-    ) {
+    fun markKnownFromEvent(ev: FrigateEvent, label: String, plate: String?, notifyNextTime: Boolean, ignoreSpot: Boolean) {
         viewModelScope.launch {
             val site = SettingsRepository.siteConfig(ev.siteId)
-            val isPerson = ev.label == "person"
-            val cleanPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotBlank() }
-            if (!isPerson && cleanPlate != null) {
-                SettingsRepository.update { s ->
-                    val filtered = s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate }
-                    s.copy(allowedPlates = filtered + AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime))
-                }
-            }
-            val id = "known-${System.currentTimeMillis()}"
-            var savedPath = ""
-            var sig: List<Float>? = null
-            val bytes = FrigateApi.fetchBytes(site, FrigateApi.thumbnailUrl(site, ev.id))
-            if (bytes != null) {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
-                    sig = computeBitmapSignature(bmp)
-                    bmp.recycle()
-                }
-                val dest = File(SettingsRepository.allowedCarsDir(), "$id.jpg")
-                dest.writeBytes(bytes)
-                savedPath = dest.absolutePath
-            }
-            val entry = AllowedCar(
-                id = id,
-                label = label,
-                siteId = ev.siteId,
-                camera = ev.camera,
-                isParked = !isPerson && ev.boxNorm != null,
-                imagePath = savedPath,
-                boxNorm = ev.boxNorm,
-                signature = sig,
-                entityType = if (isPerson) "person" else "vehicle",
-                plate = cleanPlate,
-                subLabel = label,
-                notifyOnMatch = notifyNextTime,
-            )
-            SettingsRepository.update { it.copy(allowedCars = it.allowedCars + entry) }
+            val photo = FrigateApi.fetchBytes(site, FrigateApi.thumbnailUrl(site, ev.id))
+            saveKnown(ev.siteId, ev.camera, ev.label == "person", ev.boxNorm, photo, label, plate, notifyNextTime, ignoreSpot)
             FrigateApi.setEventSubLabel(site, ev.id, label)
-            val modeText = if (notifyNextTime) "will notify" else "muted"
-            showToast("Saved known: $label ($modeText)")
         }
+    }
+
+    private fun saveKnown(
+        siteId: String,
+        camera: String,
+        isPerson: Boolean,
+        boxNorm: List<Float>?,
+        photo: ByteArray?,
+        label: String,
+        plate: String?,
+        notifyNextTime: Boolean,
+        ignoreSpot: Boolean,
+    ) {
+        val cleanPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotBlank() && !isPerson }
+        val parked = ignoreSpot && !isPerson && boxNorm != null
+        val id = "${if (parked) "parked" else "known"}-${System.currentTimeMillis()}"
+        val savedPath = photo?.let { bytes ->
+            File(SettingsRepository.allowedCarsDir(), "$id.jpg").apply { writeBytes(bytes) }.absolutePath
+        }.orEmpty()
+        val entry = AllowedCar(
+            id = id,
+            label = label,
+            siteId = siteId,
+            camera = camera,
+            isParked = parked,
+            imagePath = savedPath,
+            boxNorm = boxNorm,
+            entityType = if (isPerson) "person" else "vehicle",
+            plate = cleanPlate,
+            subLabel = label,
+            notifyOnMatch = notifyNextTime,
+        )
+        SettingsRepository.update { s ->
+            val plates = if (cleanPlate == null) s.allowedPlates
+            else s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate } + AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime)
+            s.copy(allowedPlates = plates, allowedCars = s.allowedCars + entry)
+        }
+        showToast("Saved $label")
     }
 
     fun toggleFavoriteCamera(siteId: String, cameraId: String) {
@@ -480,7 +453,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             s.copy(favoriteCameras = next)
         }
         val added = key in settings.value.favoriteCameras
-        showToast(if (added) "Pinned ${friendlyCameraName(cameraId)} to Favorites" else "Removed from Favorites")
+        showToast(if (added) "${friendlyCameraName(cameraId)} added to favorites" else "Removed from favorites")
     }
 
     fun moveCameraOrder(siteId: String, cameraId: String, delta: Int) {
@@ -501,23 +474,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun snoozeAlerts(minutes: Int) {
-        val until = if (minutes <= 0) 0L else System.currentTimeMillis() / 1000L + minutes * 60L
+        val until = System.currentTimeMillis() / 1000L + minutes * 60L
         SettingsRepository.update { s ->
             s.copy(notifPrefs = s.notifPrefs.copy(snoozeUntilEpochSec = until))
         }
         showToast(if (minutes <= 0) "Snooze cancelled" else "Alerts snoozed for ${minutes}m")
     }
 
-    fun toggleBiometricLock(enabled: Boolean) {
-        SettingsRepository.update { it.copy(biometricLockEnabled = enabled) }
-        showToast(if (enabled) "Biometric app lock enabled" else "Biometric app lock disabled")
+    fun silenceCamera(siteId: String, camera: String, minutes: Int) {
+        SettingsRepository.update { it.copy(notifPrefs = it.notifPrefs.silence("$siteId:$camera", minutes, System.currentTimeMillis() / 1000L)) }
+        val name = friendlyCameraName(camera)
+        showToast(if (minutes == 0) "$name can alert you again" else "$name silenced for ${SILENCE_CHOICES.first { it.first == minutes }.second}")
     }
 
-    fun setCameraPrivacyToggle(siteId: String, cameraId: String, feature: String, enabled: Boolean) {
+    fun toggleBiometricLock(enabled: Boolean) {
+        if (enabled && !canUnlockWithDevice(getApplication())) {
+            showToast("Set a screen lock on this phone first")
+            return
+        }
+        SettingsRepository.update { it.copy(biometricLockEnabled = enabled) }
+        showToast(if (enabled) "App lock on" else "App lock off")
+    }
+
+    fun setCameraFeature(siteId: String, cameraId: String, feature: String, enabled: Boolean) {
         viewModelScope.launch {
             val site = SettingsRepository.siteConfig(siteId)
-            val ok = FrigateApi.setCameraToggle(site, cameraId, feature, enabled)
-            showToast(if (ok) "${friendlyCameraName(cameraId)} $feature ${if (enabled) "ON" else "OFF"}" else "Failed to toggle $feature")
+            val ok = when (FrigateApi.setCameraToggle(site, cameraId, feature, enabled)) {
+                true -> true.also { setFeature(siteId, cameraId, feature, enabled) }
+                false -> false
+                null -> withTimeoutOrNull(5000) {
+                    cameraFeatures.first { it["$siteId:$cameraId"]?.get(feature) == enabled }
+                } != null
+            }
+            val what = when (feature) { "detect" -> "Detection"; "recordings" -> "Recording"; else -> "Snapshots" }
+            showToast(
+                if (ok) "$what ${if (enabled) "on" else "off"} for ${friendlyCameraName(cameraId)}"
+                else "$what didn't change. This login may not be allowed to."
+            )
         }
     }
 
@@ -527,9 +520,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = !ev.retainIndefinitely
             val ok = FrigateApi.setEventRetain(site, ev.id, next)
             if (ok) {
-                showToast(if (next) "Starred & retained event" else "Removed retention lock")
+                showToast(if (next) "Saved. Frigate will keep it." else "No longer kept")
                 refreshEventsForSite(ev.siteId)
-            } else showToast("Failed to update retain")
+            } else showToast("That didn't save. This login may not be allowed to.")
             onDone(ok)
         }
     }
@@ -539,9 +532,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val site = SettingsRepository.siteConfig(ev.siteId)
             val ok = FrigateApi.deleteEvent(site, ev.id)
             if (ok) {
-                showToast("Deleted event")
+                showToast("Deleted")
                 refreshEventsForSite(ev.siteId)
-            } else showToast("Failed to delete event")
+            } else showToast("Not deleted. This login may not be allowed to.")
             onDone(ok)
         }
     }
@@ -549,10 +542,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importConfigJson(raw: String) {
         val res = SettingsRepository.importConfigJson(raw)
         if (res.isSuccess) {
-            showToast("Imported ${res.getOrNull()} Frigate instance(s)")
+            showToast("Settings imported")
             refreshAllSites()
         } else {
-            showToast("Import failed: ${res.exceptionOrNull()?.message ?: "invalid JSON"}")
+            showToast("That isn't a FrigView config")
         }
     }
 
@@ -560,40 +553,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val site = SettingsRepository.siteConfig(siteId)
             val ev = _events.value[siteId]?.firstOrNull {
-                it.camera == camera && it.label in setOf("car", "truck", "motorcycle")
+                it.camera == camera && it.label in setOf("car", "truck", "motorcycle") && it.boxNorm != null
             }
-            val path = if (ev != null) FrigateApi.thumbnailUrl(site, ev.id) else FrigateApi.latestSnapshotUrl(site, camera)
-            val bytes = FrigateApi.fetchBytes(site, path)
-            if (bytes == null) {
-                showToast("Could not grab snapshot")
+            if (ev == null) {
+                showToast("No car seen on ${friendlyCameraName(camera)} lately")
                 return@launch
             }
-            var sig: List<Float>? = null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
-                sig = computeBitmapSignature(bmp)
-                bmp.recycle()
-            }
-            val id = "parked-${System.currentTimeMillis()}"
-            val dest = File(SettingsRepository.allowedCarsDir(), "$id.jpg")
-            dest.writeBytes(bytes)
-            val entry = AllowedCar(
-                id = id,
-                label = label.ifBlank { "Parked on ${friendlyCameraName(camera)}" },
-                siteId = siteId,
-                camera = camera,
-                isParked = true,
-                imagePath = dest.absolutePath,
-                boxNorm = ev?.boxNorm,
-                signature = sig,
-            )
-            SettingsRepository.update { it.copy(allowedCars = it.allowedCars + entry) }
-            showToast("Ignored parked car on ${friendlyCameraName(camera)}")
+            val photo = FrigateApi.fetchBytes(site, FrigateApi.thumbnailUrl(site, ev.id))
+            saveKnown(siteId, camera, false, ev.boxNorm, photo, label.ifBlank { "Parked at ${friendlyCameraName(camera)}" }, ev.plate, notifyNextTime = false, ignoreSpot = true)
         }
     }
 
-    fun importCarPhoto(uri: Uri, label: String) {
-        val added = SettingsRepository.importCarPhoto(uri, label, settings.value.activeSite().id)
-        showToast(if (added != null) "Added car image: ${added.label}" else "Could not import image")
+    /** The photo is only for the list. The plate is what gets matched. */
+    fun importCarPhoto(uri: Uri, label: String, plate: String) {
+        val added = SettingsRepository.importCarPhoto(uri, label, plate, settings.value.activeSite().id)
+        showToast(if (added != null) "Added ${added.label}" else "That picture couldn't be opened")
     }
 
     fun addAllowedPlate(plate: String, label: String) {
@@ -615,10 +589,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateNotifPrefs(transform: (NotificationPrefs) -> NotificationPrefs) {
-        SettingsRepository.update { s ->
-            val next = transform(s.notifPrefs)
-            AlertMonitorService.syncRunning(getApplication(), next.enabled)
-            s.copy(notifPrefs = next)
-        }
+        val was = settings.value.notifPrefs.enabled
+        SettingsRepository.update { it.copy(notifPrefs = transform(it.notifPrefs)) }
+        val now = settings.value.notifPrefs.enabled
+        if (now != was) AlertMonitorService.syncRunning(getApplication(), now)
     }
 }

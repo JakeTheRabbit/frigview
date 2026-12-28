@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.KeyManager
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -55,9 +56,6 @@ object NetworkClients {
         }
         tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
     }
-
-    private fun hostOf(url: String): String? =
-        runCatching { java.net.URI(url.trim()).host?.lowercase() }.getOrNull()
 
     fun syncSiteConfigs(sites: List<SiteConfig>) {
         sitesByHost.clear()
@@ -100,9 +98,9 @@ object NetworkClients {
         "✓ $cn · exp $exp"
     }
 
-    private fun buildClient(site: SiteConfig?, streaming: Boolean): OkHttpClient {
+    private fun buildClient(site: SiteConfig?, streaming: Boolean, sendFrigateLogin: Boolean = true): OkHttpClient {
         val keyManagers = site?.let { loadKeyManagers(it.clientCertPath, it.clientCertPassword) }
-        val trustSelfSigned = site?.allowSelfSignedTls ?: true
+        val trustSelfSigned = site?.allowSelfSignedTls ?: false
         val tm: X509TrustManager = if (trustSelfSigned) trustAllManager else defaultTrustManager
         val ssl = SSLContext.getInstance("TLS").apply {
             init(keyManagers, arrayOf<TrustManager>(tm), SecureRandom())
@@ -127,7 +125,7 @@ object NetworkClients {
                 rb.header("Authorization", Credentials.basic(site.proxyBasicUser.trim(), site.proxyBasicPass))
                 hasExplicitAuth = true
             }
-            if (!hasExplicitAuth) {
+            if (!hasExplicitAuth && sendFrigateLogin) {
                 val token = cookieStore[orig.url.host]?.get("frigate_token")?.value
                 if (!token.isNullOrBlank()) {
                     rb.header("Authorization", "Bearer $token")
@@ -139,7 +137,7 @@ object NetworkClients {
         val b = OkHttpClient.Builder()
             .dispatcher(disp)
             .sslSocketFactory(ssl.socketFactory, tm)
-            .cookieJar(cookieJar)
+            .cookieJar(if (sendFrigateLogin) cookieJar else CookieJar.NO_COOKIES)
             .addInterceptor(siteHeadersInterceptor)
             .followRedirects(true)
             .followSslRedirects(true)
@@ -155,6 +153,19 @@ object NetworkClients {
         val headersSig = site.customHeaders.joinToString("|") { "${it.key}=${it.value}" }
         val key = "${site.id}|$streaming|${site.clientCertPath}|${site.clientCertPassword.hashCode()}|${headersSig.hashCode()}|${site.proxyBasicUser}|${site.proxyBasicPass.hashCode()}|${site.allowSelfSignedTls}"
         return clientCache.getOrPut(key) { buildClient(site, streaming) }
+    }
+
+    /**
+     * Home Assistant gets its own client. It must never see Frigate's proxy headers, cookies or login,
+     * and since it carries the access token, certificates are only waved through on the home network.
+     */
+    fun haClientFor(site: SiteConfig, baseUrl: String): OkHttpClient {
+        val trustSelfSigned = site.allowSelfSignedTls && isLanHost(hostOf(baseUrl))
+        val key = "ha|${site.id}|$trustSelfSigned|${site.clientCertPath}|${site.clientCertPassword.hashCode()}"
+        return clientCache.getOrPut(key) {
+            val bare = site.copy(customHeaders = emptyList(), proxyBasicUser = "", allowSelfSignedTls = trustSelfSigned)
+            buildClient(bare, streaming = false, sendFrigateLogin = false)
+        }
     }
 
     fun clientForUrl(url: String, streaming: Boolean = false): OkHttpClient {
@@ -188,10 +199,19 @@ object FrigateApi {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val loggedInHosts = ConcurrentHashMap<String, Long>()
     private val resolvedBases = ConcurrentHashMap<String, String>()
+    private val refusedLogins = ConcurrentHashMap<String, Long>()
+    private val problems = ConcurrentHashMap<String, SiteProblem>()
+
+    enum class SiteProblem { LOGIN, CERTIFICATE }
+
+    /** Why the last request failed, when it was something other than not getting through. */
+    fun problemWith(siteId: String): SiteProblem? = problems[siteId]
 
     fun clearResolvedHosts() {
         resolvedBases.clear()
         loggedInHosts.clear()
+        refusedLogins.clear()
+        problems.clear()
     }
 
     private fun cleanUrl(url: String): String = url.trim().trimEnd('/')
@@ -249,6 +269,7 @@ object FrigateApi {
         }
         val activeUrl = resolveActiveBase(site)
         if (activeUrl.isBlank()) return@withContext Result.failure(IllegalStateException("No valid URL configured"))
+        refusedLogins.clear()
         ensureLogin(site, force = true)
         val client = NetworkClients.clientFor(site)
         val req = Request.Builder().url("$activeUrl/api/config").get().build()
@@ -279,6 +300,8 @@ object FrigateApi {
             val url = "$b/api/login"
             val last = loggedInHosts[url] ?: 0L
             if (!force && System.currentTimeMillis() - last < 30 * 60_000L) return@withContext true
+            // Repeating a wrong password every second can get the phone locked out.
+            if (System.currentTimeMillis() - (refusedLogins[url] ?: 0L) < 30_000L) return@withContext false
             val payload = buildJsonObject {
                 put("user", site.username)
                 put("password", site.password)
@@ -288,52 +311,72 @@ object FrigateApi {
                 NetworkClients.clientFor(site).newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         loggedInHosts[url] = System.currentTimeMillis()
+                        refusedLogins.remove(url)
                         true
-                    } else false
+                    } else {
+                        if (resp.code == 401) refusedLogins[url] = System.currentTimeMillis()
+                        false
+                    }
                 }
             }.getOrDefault(false)
         }
 
     private suspend fun getText(site: SiteConfig, path: String): String? =
+        get(site, path, NetworkClients.clientFor(site)) { it.string() }
+
+    /** Accepts a path or a full URL on either of the site's addresses. */
+    suspend fun fetchBytes(site: SiteConfig, path: String): ByteArray? =
+        get(site, relativePath(site, path), NetworkClients.clientFor(site)) { it.bytes() }
+
+    /** Streams a file to disk. Frigate can take a while to put a long clip together before it answers. */
+    suspend fun download(site: SiteConfig, path: String, dest: File): Boolean {
+        val client = NetworkClients.clientFor(site).newBuilder().readTimeout(3, TimeUnit.MINUTES).build()
+        return get(site, relativePath(site, path), client) { body ->
+            dest.outputStream().use { out -> body.byteStream().copyTo(out) }
+            true
+        } ?: false
+    }
+
+    private fun relativePath(site: SiteConfig, url: String): String =
+        listOf(cleanUrl(site.baseUrl), cleanUrl(site.externalUrl))
+            .firstOrNull { it.isNotBlank() && url.startsWith("$it/") }
+            ?.let { url.removePrefix(it) } ?: url
+
+    private suspend fun <T : Any> get(site: SiteConfig, path: String, client: OkHttpClient, read: (ResponseBody) -> T): T? =
         withContext(Dispatchers.IO) {
             if (!site.hasAnyUrl()) return@withContext null
             ensureLogin(site)
-            val client = NetworkClients.clientFor(site)
-            fun callOn(baseUrl: String): Pair<Int, String?> {
+            fun callOn(baseUrl: String): Pair<Int, T?> {
                 val req = Request.Builder().url("$baseUrl$path").get().build()
                 return client.newCall(req).execute().use { r ->
-                    r.code to if (r.isSuccessful) r.body?.string() else null
+                    if (r.code == 401) problems[site.id] = SiteProblem.LOGIN else problems.remove(site.id)
+                    r.code to if (r.isSuccessful) r.body?.let(read) else null
                 }
             }
             val currentBase = base(site)
-            val (code, body) = runCatching { callOn(currentBase) }.getOrDefault(0 to null)
+            val (code, body) = runCatching { callOn(currentBase) }.getOrElse {
+                if (it is SSLException) problems[site.id] = SiteProblem.CERTIFICATE else problems.remove(site.id)
+                0 to null
+            }
+            if (body != null) return@withContext body
             if (code == 401 && site.username.isNotBlank()) {
                 ensureLogin(site, force = true)
                 return@withContext runCatching { callOn(currentBase).second }.getOrNull()
             }
-            if (body != null) return@withContext body
-            // Automatic failover between LAN and External Reverse Proxy URL if request failed
+            // Try the other address only when this one can't be reached. A 404 is a real answer.
+            if (code != 0 && code !in 502..504) return@withContext null
             val alt = if (currentBase == cleanUrl(site.baseUrl)) cleanUrl(site.externalUrl) else cleanUrl(site.baseUrl)
-            if (alt.isNotBlank() && alt != currentBase) {
-                resolvedBases[site.id] = alt
-                ensureLogin(site, force = true)
-                return@withContext runCatching { callOn(alt).second }.getOrNull()
-            }
-            null
+            if (alt.isBlank() || alt == currentBase) return@withContext null
+            resolvedBases[site.id] = alt
+            ensureLogin(site, force = true)
+            runCatching { callOn(alt).second }.getOrNull()
         }
 
-    suspend fun fetchBytes(site: SiteConfig, path: String): ByteArray? =
-        withContext(Dispatchers.IO) {
-            if (!site.hasAnyUrl()) return@withContext null
-            ensureLogin(site)
-            val url = if (path.startsWith("http")) path else "${base(site)}$path"
-            val req = Request.Builder().url(url).get().build()
-            runCatching {
-                NetworkClients.clientFor(site).newCall(req).execute().use { r ->
-                    if (r.isSuccessful) r.body?.bytes() else null
-                }
-            }.getOrNull()
-        }
+    /** Frigate's config with camera logins in it. Only Frigate admins get it. */
+    suspend fun rawConfig(site: SiteConfig): String? = getText(site, "/api/config/raw")?.let { text ->
+        // Newer versions wrap the file in a JSON string.
+        runCatching { json.parseToJsonElement(text).jsonPrimitive.content }.getOrDefault(text)
+    }
 
     suspend fun fetchCameras(site: SiteConfig): List<CameraInfo> {
         val text = getText(site, "/api/config") ?: return emptyList()
@@ -353,20 +396,25 @@ object FrigateApi {
         val outdoorSet = if (site.outdoorCameras.isNotEmpty()) site.outdoorCameras.toSet() else outsideFromFrigate
 
         val camerasObj = root["cameras"]?.jsonObject ?: return emptyList()
+        val go2rtcNames = ((root["go2rtc"] as? JsonObject)?.get("streams") as? JsonObject)?.keys?.takeIf { it.isNotEmpty() }
+            ?: getText(site, "/api/go2rtc/streams")?.let { t -> runCatching { json.parseToJsonElement(t).jsonObject.keys }.getOrNull() }
+            ?: emptySet()
+        val sources = ((root["go2rtc"] as? JsonObject)?.get("streams") as? JsonObject).orEmpty().mapValues { (_, v) ->
+            (if (v is JsonArray) v else listOf(v)).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        }
         val list = mutableListOf<CameraInfo>()
         for ((camId, camVal) in camerasObj) {
             val obj = camVal.jsonObject
             val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
             if (!enabled) continue
-            val streams = obj["live"]?.jsonObject?.get("streams")?.jsonObject
-            var sub = "${camId}_sub"
-            var main = camId
-            if (streams != null) {
-                streams["Sub"]?.jsonPrimitive?.contentOrNull?.let { sub = it }
-                streams["Main"]?.jsonPrimitive?.contentOrNull?.let { main = it }
-                if (!streams.containsKey("Sub") && streams.isNotEmpty()) {
-                    sub = streams.values.first().jsonPrimitive.contentOrNull ?: sub
-                }
+            val live = (obj["live"] as? JsonObject)?.get("streams") as? JsonObject
+            val liveNames = live?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }?.toMap().orEmpty()
+            val (sub, main) = pickStreams(camId, liveNames, go2rtcNames)
+            fun on(section: String) = ((obj[section] as? JsonObject)?.get("enabled") as? JsonPrimitive)?.booleanOrNull
+            val features = buildMap {
+                on("detect")?.let { put("detect", it) }
+                on("record")?.let { put("recordings", it) }
+                on("snapshots")?.let { put("snapshots", it) }
             }
             val hasPtz = obj["onvif"]?.jsonObject?.get("host")?.jsonPrimitive?.contentOrNull?.isNotBlank() == true ||
                 camId.contains("ptz", ignoreCase = true)
@@ -379,6 +427,8 @@ object FrigateApi {
                     isOutdoor = outdoorSet.contains(camId),
                     groups = camGroups[camId] ?: emptyList(),
                     hasPtz = hasPtz,
+                    features = features,
+                    address = cameraAddress(main, sources),
                 )
             )
         }
@@ -489,14 +539,24 @@ object FrigateApi {
             runCatching { NetworkClients.clientFor(site).newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
         }
 
-    suspend fun setCameraToggle(site: SiteConfig, camera: String, feature: String, enabled: Boolean): Boolean =
+    /**
+     * Turns a camera feature (`detect`, `recordings`, `snapshots`) on or off.
+     * True: Frigate accepted it. False: it failed. Null: sent over the live socket, because Frigate
+     * before 0.18 has no web address for this. The socket then reports the new state.
+     */
+    suspend fun setCameraToggle(site: SiteConfig, camera: String, feature: String, enabled: Boolean): Boolean? =
         withContext(Dispatchers.IO) {
             if (base(site).isBlank()) return@withContext false
             ensureLogin(site)
             val state = if (enabled) "ON" else "OFF"
-            val url = "${base(site)}/api/$camera/$feature/set/$state"
-            val req = Request.Builder().url(url).post("".toRequestBody(jsonMedia)).build()
-            runCatching { NetworkClients.clientFor(site).newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+            val body = buildJsonObject { put("value", state) }.toString().toRequestBody(jsonMedia)
+            val req = Request.Builder().url("${base(site)}/api/camera/$camera/set/$feature").put(body).build()
+            val code = runCatching { NetworkClients.clientFor(site).newCall(req).execute().use { it.code } }.getOrDefault(0)
+            when {
+                code in 200..299 -> true
+                code == 404 || code == 405 -> if (publish(site, "$camera/$feature/set", state)) null else false
+                else -> false
+            }
         }
 
     suspend fun fetchStats(site: SiteConfig): FrigateStats? {
@@ -549,6 +609,15 @@ object FrigateApi {
     fun thumbnailUrl(site: SiteConfig, eventId: String): String =
         "${base(site)}/api/events/$eventId/thumbnail.jpg"
 
+    fun objectSnapshotUrl(site: SiteConfig, eventId: String): String =
+        "${base(site)}/api/events/$eventId/snapshot.jpg?crop=1&bbox=0&height=600"
+
+    fun recordedFrameUrl(site: SiteConfig, camera: String, atSec: Double): String =
+        "${base(site)}/api/$camera/recordings/${"%.1f".format(Locale.US, atSec)}/snapshot.jpg?height=360"
+
+    fun previewGifUrl(site: SiteConfig, camera: String, startSec: Long, endSec: Long): String =
+        "${base(site)}/api/$camera/start/$startSec/end/$endSec/preview.gif"
+
     fun latestSnapshotUrl(site: SiteConfig, camera: String): String =
         "${base(site)}/api/$camera/latest.jpg"
 
@@ -557,15 +626,24 @@ object FrigateApi {
         camera: String,
         afterSec: Long,
         beforeSec: Long,
-    ): List<RecordingSegment> {
-        val text = getText(site, "/api/$camera/recordings?after=$afterSec&before=$beforeSec") ?: return emptyList()
-        val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return emptyList()
-        return arr.mapNotNull { el ->
+    ): List<RecordingSegment> = fetchSegmentsOrNull(site, camera, afterSec, beforeSec).orEmpty()
+
+    /** Null when Frigate didn't answer, which is not the same as nothing being recorded. */
+    suspend fun fetchSegmentsOrNull(
+        site: SiteConfig,
+        camera: String,
+        afterSec: Long,
+        beforeSec: Long,
+    ): List<RecordingSegment>? {
+        val text = getText(site, "/api/$camera/recordings?after=$afterSec&before=$beforeSec") ?: return null
+        val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return null
+        val raw = arr.mapNotNull { el ->
             val o = el.jsonObject
-            val s = o["start_time"]?.jsonPrimitive?.doubleOrNull?.toLong() ?: return@mapNotNull null
-            val e = o["end_time"]?.jsonPrimitive?.doubleOrNull?.toLong() ?: return@mapNotNull null
-            RecordingSegment(s, e)
+            val s = o["start_time"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null
+            val e = o["end_time"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null
+            s to e
         }
+        return clipSegments(raw, afterSec, beforeSec)
     }
 
     suspend fun fetchEventsInRange(
@@ -593,18 +671,29 @@ object FrigateApi {
         return obj["presets"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
     }
 
-    suspend fun sendPtz(site: SiteConfig, camera: String, command: String): Boolean =
-        withContext(Dispatchers.IO) {
-            if (base(site).isBlank()) return@withContext false
-            ensureLogin(site)
-            val url = "${base(site)}/api/$camera/ptz/$command"
-            val req = Request.Builder().url(url).post("".toRequestBody(jsonMedia)).build()
-            runCatching { NetworkClients.clientFor(site).newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
-        }
+    /** Frigate only takes camera movement over its live socket. A move runs until `STOP` is sent. */
+    fun sendPtz(site: SiteConfig, camera: String, command: String): Boolean = publish(site, "$camera/ptz", command)
 
-    fun watchCameraActivity(
+    private val liveSockets = ConcurrentHashMap<String, WebSocket>()
+
+    private fun publish(site: SiteConfig, topic: String, payload: String): Boolean {
+        val msg = buildJsonObject {
+            put("topic", topic)
+            put("payload", payload)
+            put("retain", false)
+        }
+        return liveSockets[site.id]?.send(msg.toString()) ?: false
+    }
+
+    /**
+     * Opens Frigate's live socket. It reports moving objects and feature switches, and carries camera
+     * movement commands. [onClosed] fires once if the connection drops by itself.
+     */
+    fun openLiveSocket(
         site: SiteConfig,
         onActivity: (Map<String, List<String>>) -> Unit,
+        onFeature: (camera: String, feature: String, on: Boolean) -> Unit,
+        onClosed: () -> Unit,
     ): WebSocket? {
         val b = base(site)
         if (b.isBlank()) return null
@@ -618,27 +707,77 @@ object FrigateApi {
         if (cookie.isNotBlank()) rb.header("Cookie", cookie)
         NetworkClients.frigateTokenFor(wsUrl)?.let { rb.header("Authorization", "Bearer $it") }
 
+        val tracker = ActivityTracker()
         return NetworkClients.clientFor(site, streaming = true).newWebSocket(rb.build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                liveSockets[site.id] = webSocket
+                // Frigate stays quiet about current activity until it is asked.
+                webSocket.send("""{"topic":"onConnect","payload":"","retain":false}""")
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching {
-                    val root = json.parseToJsonElement(text).jsonObject
-                    if (root["topic"]?.jsonPrimitive?.contentOrNull != "camera_activity") return
-                    val payloadStr = root["payload"]?.jsonPrimitive?.contentOrNull ?: return
-                    val camsObj = json.parseToJsonElement(payloadStr).jsonObject
-                    val active = mutableMapOf<String, List<String>>()
-                    for ((cam, v) in camsObj) {
-                        val objs = v.jsonObject["objects"]?.jsonArray ?: continue
-                        val moving = objs.mapNotNull { o ->
-                            val oo = o.jsonObject
-                            val stationary = oo["stationary"]?.jsonPrimitive?.booleanOrNull ?: false
-                            if (!stationary) oo["label"]?.jsonPrimitive?.contentOrNull else null
-                        }.distinct()
-                        if (moving.isNotEmpty()) active[cam] = moving
-                    }
-                    onActivity(active)
-                }
+                runCatching { handleLiveMessage(text, tracker, onActivity, onFeature) }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = dropped(webSocket)
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = dropped(webSocket)
+
+            private fun dropped(webSocket: WebSocket) {
+                liveSockets.remove(site.id, webSocket)
+                onClosed()
             }
         })
+    }
+
+    internal fun handleLiveMessage(
+        text: String,
+        tracker: ActivityTracker,
+        onActivity: (Map<String, List<String>>) -> Unit,
+        onFeature: (camera: String, feature: String, on: Boolean) -> Unit,
+    ) {
+        val root = json.parseToJsonElement(text).jsonObject
+        val topic = root["topic"]?.jsonPrimitive?.contentOrNull ?: return
+        val payload = (root["payload"] as? JsonPrimitive)?.contentOrNull ?: return
+        val parts = topic.split('/')
+        when {
+            topic == "camera_activity" -> {
+                val cams = json.parseToJsonElement(payload).jsonObject
+                tracker.snapshot(cams.mapValues { (_, v) ->
+                    (v.jsonObject["objects"] as? JsonArray).orEmpty().mapIndexedNotNull { i, el ->
+                        val o = el.jsonObject
+                        val label = o["label"]?.jsonPrimitive?.contentOrNull ?: return@mapIndexedNotNull null
+                        val id = o["id"]?.jsonPrimitive?.contentOrNull ?: "$label-$i"
+                        Triple(id, label, o["stationary"]?.jsonPrimitive?.booleanOrNull ?: false)
+                    }
+                })
+                for ((cam, v) in cams) {
+                    val cfg = v.jsonObject["config"] as? JsonObject ?: continue
+                    for ((key, feature) in listOf("detect" to "detect", "record" to "recordings", "snapshots" to "snapshots")) {
+                        cfg[key]?.jsonPrimitive?.booleanOrNull?.let { onFeature(cam, feature, it) }
+                    }
+                }
+                onActivity(tracker.moving())
+            }
+            topic == "events" -> {
+                val ev = json.parseToJsonElement(payload).jsonObject
+                val after = ev["after"]?.jsonObject ?: return
+                tracker.event(
+                    type = ev["type"]?.jsonPrimitive?.contentOrNull ?: return,
+                    camera = after["camera"]?.jsonPrimitive?.contentOrNull ?: return,
+                    id = after["id"]?.jsonPrimitive?.contentOrNull ?: return,
+                    label = after["label"]?.jsonPrimitive?.contentOrNull ?: return,
+                    stationary = after["stationary"]?.jsonPrimitive?.booleanOrNull ?: false,
+                )
+                onActivity(tracker.moving())
+            }
+            parts.size == 3 && parts[2] == "state" && (payload == "ON" || payload == "OFF") ->
+                onFeature(parts[0], parts[1], payload == "ON")
+        }
     }
 }
 
@@ -682,7 +821,7 @@ object HomeAssistantApi {
             resolvedHaBases[site.id] = local
             return@withContext local
         }
-        val probeClient = NetworkClients.clientFor(site).newBuilder()
+        val probeClient = NetworkClients.haClientFor(site, local).newBuilder()
             .connectTimeout(2000, TimeUnit.MILLISECONDS)
             .readTimeout(2500, TimeUnit.MILLISECONDS)
             .build()
@@ -722,7 +861,7 @@ object HomeAssistantApi {
         if (active.isBlank()) return@withContext Result.failure(IllegalStateException("No Home Assistant URL configured"))
         val req = buildHaReqBuilder(site, "$active/api/").get().build()
         runCatching {
-            NetworkClients.clientFor(site).newCall(req).execute().use { resp ->
+            NetworkClients.haClientFor(site, active).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val hint = when (resp.code) {
                         401 -> " (check Long-Lived Access Token)"
@@ -744,11 +883,10 @@ object HomeAssistantApi {
     suspend fun getState(site: SiteConfig, entityId: String): String? =
         withContext(Dispatchers.IO) {
             if (!site.hasHaConfigured() || entityId.isBlank()) return@withContext null
-            val client = NetworkClients.clientFor(site)
             fun callOn(baseUrl: String): String? {
                 val url = "$baseUrl/api/states/${entityId.trim()}"
                 val req = buildHaReqBuilder(site, url).get().build()
-                return client.newCall(req).execute().use { resp ->
+                return NetworkClients.haClientFor(site, baseUrl).newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val body = resp.body?.string() ?: return@use null
                     json.parseToJsonElement(body).jsonObject["state"]?.jsonPrimitive?.contentOrNull
@@ -780,13 +918,12 @@ object HomeAssistantApi {
         if (!site.hasHaConfigured()) {
             return@withContext Result.failure(IllegalStateException("Home Assistant not configured"))
         }
-        val client = NetworkClients.clientFor(site)
         fun callOn(baseUrl: String): Result<Unit> = runCatching {
             val url = "$baseUrl/api/services/$domain/$service"
             val req = buildHaReqBuilder(site, url)
                 .post(data.toString().toRequestBody(jsonMedia))
                 .build()
-            client.newCall(req).execute().use { resp ->
+            NetworkClients.haClientFor(site, baseUrl).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HA answered ${resp.code}")
             }
         }

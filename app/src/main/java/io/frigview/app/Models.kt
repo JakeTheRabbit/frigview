@@ -27,7 +27,7 @@ data class SiteConfig(
     val proxyBasicPass: String = "",
     val clientCertPath: String = "",
     val clientCertPassword: String = "",
-    val allowSelfSignedTls: Boolean = true,
+    val allowSelfSignedTls: Boolean = false,
     val haUrl: String = "",
     val haExternalUrl: String = "",
     val haToken: String = "",
@@ -40,6 +40,8 @@ data class SiteConfig(
     val ttsScriptEntity: String = "",
     val outdoorCameras: List<String> = emptyList(),
     val notificationsEnabled: Boolean = true,
+    /** Camera passwords that Frigate only knows by name, such as FRIGATE_CAM_PASS. Used for talking. */
+    val cameraPasswords: Map<String, String> = emptyMap(),
 ) {
     fun hasAnyUrl(): Boolean = baseUrl.isNotBlank() || externalUrl.isNotBlank()
     fun hasHaConfigured(): Boolean = haToken.isNotBlank() && (haUrl.isNotBlank() || haExternalUrl.isNotBlank())
@@ -53,11 +55,15 @@ data class CameraInfo(
     val isOutdoor: Boolean,
     val groups: List<String> = emptyList(),
     val hasPtz: Boolean = false,
+    val features: Map<String, Boolean> = emptyMap(),
+    /** The camera's own network address, when Frigate gives it. */
+    val address: String = "",
 )
 
 data class RecordingSegment(
-    val startTime: Long,
-    val endTime: Long,
+    val startMs: Long,
+    val endMs: Long,
+    val trimmedMs: Long = 0L,
 )
 
 data class HaSecuritySnapshot(
@@ -112,7 +118,6 @@ data class AllowedCar(
     val isParked: Boolean = false,
     val imagePath: String = "",
     val boxNorm: List<Float>? = null,
-    val signature: List<Float>? = null,
     val entityType: String = "vehicle", // "vehicle" or "person"
     val plate: String? = null,
     val subLabel: String? = null,
@@ -163,6 +168,7 @@ data class NotificationPrefs(
 
 @Serializable
 data class AppSettings(
+    val settingsVersion: Int = 0,
     val sites: List<SiteConfig> = listOf(defaultPrimarySite()),
     val activeSiteId: String = "primary",
     val gridColumns: Int = 2,

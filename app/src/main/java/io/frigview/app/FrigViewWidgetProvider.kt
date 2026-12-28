@@ -60,14 +60,14 @@ class FrigViewWidgetProvider : AppWidgetProvider() {
                     val rv = RemoteViews(context.packageName, R.layout.frigview_widget)
                     rv.setTextViewText(
                         R.id.widget_title,
-                        if (cam != null) "FrigView · ${site.name} (${friendlyCameraName(cam)})" else "FrigView · ${site.name}"
+                        if (cam != null) friendlyCameraName(cam) else site.name
                     )
-                    rv.setTextViewText(R.id.widget_alerts, "$alertCount Alert${if (alertCount == 1) "" else "s"}")
+                    rv.setTextViewText(R.id.widget_alerts, when (alertCount) { 0 -> "No alerts"; 1 -> "1 alert"; else -> "$alertCount alerts" })
                     rv.setTextViewText(
                         R.id.widget_status,
-                        if (!site.hasAnyUrl()) "Tap to configure Frigate"
-                        else if (site.hasHaConfigured()) "Alarms: ${if (alarmsOn) "ON" else "OFF"} · Lights: ${if (lightsOn) "ON" else "OFF"}"
-                        else "Connected · ${cams.size} cameras"
+                        if (!site.hasAnyUrl()) "Tap to connect Frigate"
+                        else if (site.hasHaConfigured()) "Siren ${if (alarmsOn) "on" else "off"}, lights ${if (lightsOn) "on" else "off"}"
+                        else if (cams.isEmpty()) "Can't reach Frigate" else "${cams.size} cameras"
                     )
                     if (bmp != null) rv.setImageViewBitmap(R.id.widget_image, bmp)
                     rv.setOnClickPendingIntent(R.id.widget_root, openApp)

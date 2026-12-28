@@ -1,9 +1,12 @@
 package io.frigview.app
 
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.util.Log
-import android.view.LayoutInflater
+import android.view.Gravity
+import android.view.TextureView
+import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -20,6 +23,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -29,13 +33,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.rtsp.RtspMediaSource
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.extractor.ExtractorsFactory
-import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import okhttp3.Request
 import okhttp3.Response
@@ -146,55 +145,16 @@ fun LiveCameraPlayer(
     reconnectEpoch: Int = 0,
 ) {
     val context = LocalContext.current
-    var hasFirstFrame by remember(site.id, streamName, reconnectEpoch) { mutableStateOf(false) }
     var retryNonce by remember(site.id, streamName, reconnectEpoch) { mutableIntStateOf(0) }
 
-    val trackSelector = remember(site.id, streamName, reconnectEpoch, retryNonce) {
-        DefaultTrackSelector(context).apply {
-            parameters = buildUponParameters()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, mute)
-                .build()
-        }
+    // Often one that is already playing, see LivePlayers.
+    val live = remember(site.id, site.baseUrl, site.externalUrl, site.rtspBaseUrl, site.clientCertPath, site.customHeaders, streamName, reconnectEpoch, retryNonce) {
+        LivePlayers.take(context, site, streamName, reconnectEpoch, mute)
     }
+    val exoPlayer = live.player
+    var hasFirstFrame by remember(live) { mutableStateOf(live.hasPicture) }
 
-    val exoPlayer = remember(site.id, site.baseUrl, site.externalUrl, site.rtspBaseUrl, site.clientCertPath, site.customHeaders, streamName, reconnectEpoch, retryNonce) {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(300, 1200, 100, 250)
-            .build()
-
-        ExoPlayer.Builder(context)
-            .setTrackSelector(trackSelector)
-            .setLoadControl(loadControl)
-            .build()
-            .apply {
-                volume = if (mute) 0f else 1f
-                playWhenReady = true
-                val useDirectRtsp = site.rtspBaseUrl.isNotBlank() && !FrigateApi.isUsingExternalProxy(site)
-                val source = if (useDirectRtsp) {
-                    val rtspUrl = "${site.rtspBaseUrl.trim().trimEnd('/')}/$streamName"
-                    RtspMediaSource.Factory()
-                        .setForceUseRtpTcp(true)
-                        .setTimeoutMs(6000)
-                        .createMediaSource(MediaItem.fromUri(rtspUrl))
-                } else {
-                    val wsUrl = FrigateApi.mseWsUrl(site, streamName)
-                    val fmp4Factory = ExtractorsFactory { arrayOf(FragmentedMp4Extractor()) }
-                    ProgressiveMediaSource.Factory(
-                        FrigateMseDataSource.Factory(site, wsUrl),
-                        fmp4Factory,
-                    ).createMediaSource(MediaItem.fromUri("mse://$streamName"))
-                }
-                setMediaSource(source)
-                prepare()
-            }
-    }
-
-    LaunchedEffect(mute, exoPlayer, trackSelector) {
-        trackSelector.parameters = trackSelector.buildUponParameters()
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, mute)
-            .build()
-        exoPlayer.volume = if (mute) 0f else 1f
-    }
+    LaunchedEffect(mute, live) { live.mute(mute) }
 
     var pendingRetry by remember(exoPlayer) { mutableStateOf(false) }
     LaunchedEffect(pendingRetry) {
@@ -205,6 +165,11 @@ fun LiveCameraPlayer(
         }
     }
 
+    LaunchedEffect(live) {
+        while (!live.stuck) delay(2000)
+        pendingRetry = true
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
@@ -213,36 +178,75 @@ fun LiveCameraPlayer(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                LivePlayers.onScreenFailure(error)
                 pendingRetry = true
+            }
+
+            // The server hung up. Without this the last picture would stay there looking live.
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) pendingRetry = true
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
             exoPlayer.removeListener(listener)
-            exoPlayer.release()
+            LivePlayers.giveBack(live)
         }
     }
 
-    Box(modifier = modifier.background(Color(0xFF0E1117))) {
-        AndroidView(
-            factory = { ctx ->
-                (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null) as PlayerView).apply {
-                    useController = false
-                    resizeMode = if (fillCrop) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    player = exoPlayer
-                }
-            },
-            update = { if (it.player !== exoPlayer) it.player = exoPlayer },
-            modifier = Modifier.fillMaxSize(),
-        )
+    Box(modifier = modifier.background(CardDark)) {
+        key(live) {
+            AndroidView(factory = { ctx -> LiveView(ctx, live, fillCrop) }, modifier = Modifier.fillMaxSize())
+        }
         if (!hasFirstFrame) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
                 strokeWidth = 2.dp,
-                color = Color(0xFF38BDF8),
+                color = AccentCyan,
             )
         }
     }
+}
+
+/** Shows a running stream by borrowing its picture. */
+@OptIn(UnstableApi::class)
+private class LiveView(context: Context, private val live: LivePlayers.Live, fillCrop: Boolean) :
+    FrameLayout(context), TextureView.SurfaceTextureListener, Player.Listener {
+    private val texture = TextureView(context)
+    private val frame = AspectRatioFrameLayout(context)
+
+    init {
+        frame.resizeMode = if (fillCrop) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        texture.surfaceTextureListener = this
+        texture.setSurfaceTexture(live.texture)
+        frame.addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(frame, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        live.player.addListener(this)
+        onVideoSizeChanged(live.player.videoSize)
+    }
+
+    override fun onDetachedFromWindow() {
+        live.player.removeListener(this)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onVideoSizeChanged(videoSize: VideoSize) {
+        if (videoSize.height > 0) frame.setAspectRatio(videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
+    }
+
+    // The view makes a texture of its own when it is taken off the screen and put back.
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        if (surface !== live.texture && !live.texture.isReleased) texture.setSurfaceTexture(live.texture)
+    }
+
+    // LivePlayers decides when the stream's own texture goes.
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture) = surface !== live.texture
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 }
 
 @OptIn(UnstableApi::class)
@@ -283,45 +287,4 @@ fun buildVodPlayer(
             playWhenReady = true
             prepare()
         }
-}
-
-fun epochMsToVodMs(
-    epochMs: Long,
-    windowStartSec: Long,
-    segments: List<RecordingSegment>,
-    vodDurationMs: Long,
-): Long {
-    if (segments.isEmpty()) {
-        val raw = (epochMs - windowStartSec * 1000L).coerceAtLeast(0L)
-        return if (vodDurationMs > 0L) raw.coerceAtMost(vodDurationMs) else raw
-    }
-    val sorted = segments.sortedBy { it.startTime }
-    var accMs = 0L
-    for (seg in sorted) {
-        val sMs = seg.startTime * 1000L
-        val eMs = seg.endTime * 1000L
-        val segDur = (eMs - sMs).coerceAtLeast(0L)
-        if (epochMs <= sMs) return accMs
-        if (epochMs <= eMs) return accMs + (epochMs - sMs)
-        accMs += segDur
-    }
-    return if (vodDurationMs > 0L) accMs.coerceAtMost(vodDurationMs) else accMs
-}
-
-fun vodMsToEpochMs(
-    vodMs: Long,
-    windowStartSec: Long,
-    segments: List<RecordingSegment>,
-): Long {
-    if (segments.isEmpty()) return windowStartSec * 1000L + vodMs.coerceAtLeast(0L)
-    val sorted = segments.sortedBy { it.startTime }
-    var remaining = vodMs.coerceAtLeast(0L)
-    for (seg in sorted) {
-        val sMs = seg.startTime * 1000L
-        val eMs = seg.endTime * 1000L
-        val segDur = (eMs - sMs).coerceAtLeast(0L)
-        if (remaining <= segDur) return sMs + remaining
-        remaining -= segDur
-    }
-    return sorted.last().endTime * 1000L
 }

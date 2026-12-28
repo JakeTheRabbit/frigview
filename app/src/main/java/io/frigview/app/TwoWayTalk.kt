@@ -15,7 +15,8 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Pure-Kotlin Two-Way Audio (RTSP ONVIF / go2rtc backchannel) client.
+ * Pure-Kotlin Two-Way Audio. Reolink cameras are reached directly, see [ReolinkTalk]. Everything
+ * else goes through the RTSP ONVIF / go2rtc backchannel.
  *
  * Captures 8 kHz mono PCM from the Android microphone, encodes 20 ms frames to
  * G.711 μ-law (PCMU) or A-law (PCMA) depending on the camera's SDP `sendonly`
@@ -41,10 +42,11 @@ class TwoWayTalkSession {
             var socket: Socket? = null
             var recorder: AudioRecord? = null
             try {
+                if (talkNatively(site, camera, onStatus)) return@launch
                 val rtspUrl = resolveRtspUrl(site, camera)
                 if (rtspUrl == null) {
                     withContext(Dispatchers.Main) {
-                        onStatus("Two-way audio requires an RTSP Base URL in Settings (e.g. rtsp://host:8554)")
+                        onStatus("Add the address for talking in Settings, for example rtsp://192.168.1.50:8554")
                     }
                     return@launch
                 }
@@ -76,7 +78,7 @@ class TwoWayTalkSession {
                 }
 
                 val track = parseBackchannelTrack(descResp.body, rtspUrl)
-                    ?: error("No two-way audio backchannel track advertised for ${camera.label}")
+                    ?: error("it doesn't offer a way to talk")
 
                 // 2. SETUP backchannel audio track over TCP interleaved (ch 0-1)
                 val setupResp = rtspRequest(
@@ -127,7 +129,7 @@ class TwoWayTalkSession {
                 }
                 recorder.startRecording()
 
-                withContext(Dispatchers.Main) { onStatus("Two-way talk active (${camera.label})") }
+                withContext(Dispatchers.Main) { onStatus("Talking through ${camera.label}") }
 
                 // 5. Stream 20 ms G.711 frames (160 samples = 160 bytes)
                 val pcmFrame = ShortArray(160)
@@ -173,7 +175,7 @@ class TwoWayTalkSession {
             } catch (t: Throwable) {
                 Log.w("FrigViewTalk", "Two-way talk error: ${t.message}")
                 withContext(Dispatchers.Main) {
-                    onStatus("Talk error: ${t.message ?: "unavailable"}")
+                    onStatus("Couldn't talk through this camera: ${t.message ?: "no answer"}")
                 }
             } finally {
                 running.set(false)
@@ -189,6 +191,47 @@ class TwoWayTalkSession {
         running.set(false)
         job?.cancel()
         job = null
+    }
+
+    /** Returns false when this isn't a Reolink camera we can reach, so the standard way gets its turn. */
+    @SuppressLint("MissingPermission")
+    private suspend fun talkNatively(site: SiteConfig, camera: CameraInfo, onStatus: (String) -> Unit): Boolean {
+        if (camera.address.isBlank()) return false
+        val talk = runCatching { ReolinkTalk(camera.address) }.getOrElse { return false }
+        var recorder: AudioRecord? = null
+        try {
+            val raw = FrigateApi.rawConfig(site) ?: throw TalkRefused("Frigate only gives camera logins to an admin")
+            val login = cameraLoginFrom(raw, camera.address, site.cameraPasswords) ?: throw TalkRefused("Frigate has no login for it")
+            val pcm = ShortArray(talk.open(login))
+            val rate = ReolinkTalk.SAMPLE_RATE
+            val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            recorder = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, pcm.size * 4),
+            )
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) throw TalkRefused("the microphone didn't start")
+            recorder.startRecording()
+            withContext(Dispatchers.Main) { onStatus("Talking through ${camera.label}") }
+
+            val packer = ReolinkAdpcm()
+            var lastPing = System.nanoTime()
+            // The microphone fills blocks at exactly the speed the camera plays them, so it sets the pace.
+            while (running.get() && currentCoroutineContext().isActive) {
+                val read = recorder.read(pcm, 0, pcm.size)
+                if (read < 0) throw TalkRefused("the microphone stopped")
+                if (read < pcm.size) continue
+                talk.send(packer.block(pcm))
+                if (System.nanoTime() - lastPing > 10_000_000_000L) {
+                    talk.keepAlive()
+                    lastPing = System.nanoTime()
+                }
+            }
+            return true
+        } finally {
+            runCatching { recorder?.stop() }
+            runCatching { recorder?.release() }
+            talk.close()
+        }
     }
 
     private fun resolveRtspUrl(site: SiteConfig, camera: CameraInfo): String? {

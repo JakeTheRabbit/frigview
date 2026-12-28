@@ -6,12 +6,17 @@ import android.graphics.Bitmap
 import android.net.wifi.WifiManager
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,6 +29,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -31,7 +37,6 @@ import androidx.fragment.app.FragmentActivity
 import coil.compose.AsyncImage
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
-import java.io.File
 import java.util.Locale
 
 /**
@@ -47,6 +52,12 @@ object WifiSsidHelper {
         if (cleaned.isBlank() || cleaned == "<unknown ssid>") null else cleaned
     }.getOrNull()
 }
+
+private const val UNLOCK_WITH = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+/** Without a screen lock on the phone, turning the app lock on would shut the user out. */
+fun canUnlockWithDevice(context: Context): Boolean =
+    BiometricManager.from(context).canAuthenticate(UNLOCK_WITH) == BiometricManager.BIOMETRIC_SUCCESS
 
 /**
  * Biometric / Device Credential App Lock prompt.
@@ -72,46 +83,16 @@ fun launchBiometricPrompt(
     )
     val info = BiometricPrompt.PromptInfo.Builder()
         .setTitle("Unlock FrigView")
-        .setSubtitle("Verify your identity to view cameras & security controls")
-        .setAllowedAuthenticators(
-            BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        )
+        .setSubtitle("Confirm it's you to see the cameras")
+        .setAllowedAuthenticators(UNLOCK_WITH)
         .build()
     runCatching { prompt.authenticate(info) }.onFailure { onError(it.message ?: "Biometric unavailable") }
 }
 
 @Composable
-fun BiometricLockOverlay(
-    onRequestUnlock: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgDark),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.padding(24.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.Fingerprint,
-                contentDescription = null,
-                tint = AccentCyan,
-                modifier = Modifier.size(64.dp),
-            )
-            Text("FrigView Locked", color = TextBright, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-            Text("Use fingerprint, face, or PIN to unlock", color = TextMuted, fontSize = 13.sp)
-            Button(
-                onClick = onRequestUnlock,
-                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
-            ) {
-                Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Unlock", fontWeight = FontWeight.Bold)
-            }
-        }
+fun BiometricLockOverlay(onRequestUnlock: () -> Unit) {
+    EmptyState(Icons.Outlined.Lock, "FrigView is locked", "Use your fingerprint, face or PIN.") {
+        ShButton("Unlock", onRequestUnlock, variant = ShVariant.Primary)
     }
 }
 
@@ -129,110 +110,64 @@ fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? = runCatching 
     bmp
 }.getOrNull()
 
-/**
- * Dialog to label an unknown vehicle or person as Known and choose whether to be notified next time.
- */
+/** Names a person or vehicle and decides whether to alert next time. */
 @Composable
 fun MarkKnownEntityDialog(
-    title: String,
     isPerson: Boolean,
     defaultLabel: String,
     defaultPlate: String?,
     thumbModel: Any?,
+    canIgnoreSpot: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (label: String, plate: String?, notifyNextTime: Boolean) -> Unit,
+    onConfirm: (label: String, plate: String?, notifyNextTime: Boolean, ignoreSpot: Boolean) -> Unit,
 ) {
     var label by remember { mutableStateOf(defaultLabel) }
     var plate by remember { mutableStateOf(defaultPlate.orEmpty()) }
     var notifyNextTime by remember { mutableStateOf(false) }
+    var ignoreSpot by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PanelDark,
-        shape = RoundedCornerShape(12.dp),
-        title = {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(text = title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text("Syncs to Frigate", color = UniFiBlueSoft, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-            }
-        },
+        title = { Text(if (isPerson) "Who is this?" else "Whose vehicle is this?", color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 if (thumbModel != null) {
                     AsyncImage(
                         model = thumbModel,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(130.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black),
+                        modifier = Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(10.dp)).background(CardDark),
                     )
                 }
-                OutlinedTextField(
-                    value = label,
-                    onValueChange = { label = it },
-                    label = { Text(if (isPerson) "Person Name / Label (e.g. Postie, Ben)" else "Vehicle Label (e.g. Dave's Ute, Courier)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                ShField("Name", label, { label = it }, placeholder = if (isPerson) "Postie" else "Dave's ute")
+                if (!isPerson) ShField("Number plate", plate, { plate = it }, placeholder = "ABC123")
+                SettingSwitch("Still alert me", "Alerts will use this name.", notifyNextTime) { notifyNextTime = it }
+                if (!isPerson && canIgnoreSpot) {
+                    SettingSwitch("Always parked here", "Ignores any vehicle in this exact spot unless its plate is different.", ignoreSpot) { ignoreSpot = it }
+                }
+                Text(
+                    if (isPerson) "FrigView knows them again only when Frigate puts this name to their face, so face recognition needs to be on in Frigate."
+                    else "FrigView knows a vehicle again by its plate or by the name Frigate gives it, not by how it looks.",
+                    color = TextMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
                 )
-                if (!isPerson) {
-                    OutlinedTextField(
-                        value = plate,
-                        onValueChange = { plate = it },
-                        label = { Text("License Plate (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(CardDark)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = if (notifyNextTime) "Notify me next time" else "Don't notify next time (Quiet)",
-                            color = TextBright,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                        )
-                        Text(
-                            text = if (notifyNextTime) "Alerts will still fire using this custom label"
-                            else "Future detections of this ${if (isPerson) "person" else "vehicle"} will be silenced",
-                            color = TextMuted,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    Switch(checked = notifyNextTime, onCheckedChange = { notifyNextTime = it })
-                }
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    val cleanLabel = label.trim().ifBlank { if (isPerson) "Known Person" else "Known Vehicle" }
-                    onConfirm(cleanLabel, plate.trim().takeIf { it.isNotBlank() }, notifyNextTime)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = PrimaryFg),
-                shape = RoundedCornerShape(8.dp),
-            ) {
-                Text("Save Known", fontWeight = FontWeight.SemiBold)
-            }
+            ShButton(
+                "Save",
+                onClick = { onConfirm(label.trim(), plate.trim().takeIf { it.isNotBlank() }, notifyNextTime, ignoreSpot) },
+                variant = ShVariant.Primary,
+                enabled = label.isNotBlank(),
+            )
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = TextMuted) }
-        },
+        dismissButton = { ShButton("Cancel", onDismiss) },
     )
 }
 
-/**
- * Config Export (QR Code + JSON Share/Copy) & Import dialog.
- */
+/** Moves settings to another phone, by QR code or text. */
 @Composable
 fun ConfigExportImportDialog(
     onImportJson: (String) -> Unit,
@@ -241,134 +176,122 @@ fun ConfigExportImportDialog(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val compactJson = remember { SettingsRepository.exportConfigJson(compact = true) }
-    val prettyJson = remember { SettingsRepository.exportConfigJson(compact = false) }
-    val qrBitmap = remember(compactJson) {
-        if (compactJson.length <= 2400) generateQrBitmap(compactJson, 480) else null
+    var withLogins by remember { mutableStateOf(false) }
+    val qrBitmap = remember(withLogins) {
+        val compact = SettingsRepository.exportConfigJson(compact = true, includeSecrets = withLogins)
+        if (compact.length <= 2400) generateQrBitmap(compact, 480) else null
     }
     var importText by remember { mutableStateOf("") }
-    var showImport by remember { mutableStateOf(false) }
+    var page by remember { mutableIntStateOf(0) }
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() } }.getOrNull()
+        if (text == null) onToast("That file couldn't be read") else { onImportJson(text); onDismiss() }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PanelDark,
-        title = { Text("Backup / Share Config (QR & JSON)", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        title = { Text("Move settings", color = TextBright, fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = !showImport, onClick = { showImport = false }, label = { Text("Export") })
-                    FilterChip(selected = showImport, onClick = { showImport = true }, label = { Text("Import JSON") })
-                }
-                if (!showImport) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                ShTabs(listOf("Share", "Import"), page) { page = it }
+                if (page == 0) {
+                    SettingSwitch(
+                        "Include logins",
+                        if (withLogins) "Contains your passwords and Home Assistant token. Anyone who gets it can use them."
+                        else "Passwords and tokens are left out.",
+                        withLogins,
+                    ) { withLogins = it }
                     if (qrBitmap != null) {
                         Image(
                             bitmap = qrBitmap.asImageBitmap(),
-                            contentDescription = "Config QR Code",
+                            contentDescription = "Settings as a QR code",
                             modifier = Modifier
-                                .size(200.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .align(Alignment.CenterHorizontally)
+                                .size(210.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(Color.White)
-                                .padding(6.dp),
+                                .padding(8.dp),
                         )
                     } else {
-                        Text("Config is too large for a single QR code — use Copy or Share JSON below.", color = TextMuted, fontSize = 12.sp)
+                        Text("Too much for one QR code. Copy or share the text instead.", color = TextMuted, fontSize = 13.sp)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = {
-                            clipboard.setText(AnnotatedString(prettyJson))
-                            onToast("Config JSON copied to clipboard")
-                        }) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Copy JSON", fontSize = 12.sp)
-                        }
-                        FilledTonalButton(onClick = {
+                        ShButton("Copy", {
+                            clipboard.setText(AnnotatedString(SettingsRepository.exportConfigJson(includeSecrets = withLogins)))
+                            onToast("Copied")
+                        }, Modifier.weight(1f), icon = Icons.Outlined.ContentCopy)
+                        ShButton("Share", {
                             val send = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, prettyJson)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                putExtra(Intent.EXTRA_TEXT, SettingsRepository.exportConfigJson(includeSecrets = withLogins))
                             }
-                            context.startActivity(Intent.createChooser(send, "Share FrigView Config").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Share", fontSize = 12.sp)
-                        }
+                            context.startActivity(Intent.createChooser(send, "Share settings").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }, Modifier.weight(1f), icon = Icons.Outlined.Share)
                     }
                 } else {
-                    OutlinedTextField(
-                        value = importText,
-                        onValueChange = { importText = it },
-                        label = { Text("Paste exported FrigView JSON") },
-                        minLines = 4,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = {
-                            onImportJson(importText)
-                            onDismiss()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Import & Apply") }
+                    ShButton("Choose a file", { pickFile.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth())
+                    ShField("Settings text", importText, { importText = it }, singleLine = false, minLines = 4, maxLines = 6)
+                    Text("This replaces your servers and alert settings. A file with only camera passwords leaves the rest alone.", color = TextMuted, fontSize = 13.sp)
+                    ShButton("Import", { onImportJson(importText); onDismiss() }, Modifier.fillMaxWidth(), ShVariant.Primary, enabled = importText.isNotBlank())
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) } },
+        confirmButton = { ShButton("Close", onDismiss) },
     )
 }
 
-/**
- * Frigate System Health & Storage Dashboard card.
- */
+/** Cameras online, recording space and detector speed, as shadcn stat cards. */
 @Composable
-fun FrigateHealthCard(
-    siteName: String,
-    stats: FrigateStats?,
-    onRefresh: () -> Unit,
-) {
-    Card(colors = CardDefaults.cardColors(containerColor = PanelDark), shape = RoundedCornerShape(12.dp)) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("System Health · $siteName", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                IconButton(onClick = onRefresh, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh stats", tint = TextMuted, modifier = Modifier.size(18.dp))
-                }
-            }
-            if (stats == null) {
-                Text("Tap refresh to load /api/stats from Frigate.", color = TextMuted, fontSize = 12.sp)
-            } else {
-                if (stats.detectorInferenceMs.isNotEmpty()) {
-                    val detText = stats.detectorInferenceMs.entries.joinToString(" · ") { (k, v) ->
-                        "$k: ${String.format(Locale.US, "%.1f ms", v)}"
-                    }
-                    Text("Detectors: $detText", color = LiveGreen, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-                if (stats.storageFreeGb != null && stats.storageTotalGb != null) {
-                    val used = stats.storageUsedGb ?: (stats.storageTotalGb - stats.storageFreeGb)
-                    val pct = if (stats.storageTotalGb > 0) (used / stats.storageTotalGb).toFloat().coerceIn(0f, 1f) else 0f
-                    Text(
-                        text = String.format(Locale.US, "Storage: %.1f GB free / %.1f GB total", stats.storageFreeGb, stats.storageTotalGb),
-                        color = TextBright,
-                        fontSize = 12.sp,
-                    )
-                    LinearProgressIndicator(
-                        progress = { pct },
-                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                        color = if (pct > 0.9f) AlarmRed else AccentCyan,
-                        trackColor = CardDark,
-                    )
-                }
-                val totalCams = stats.cameraFps.size
-                val offline = stats.offlineCameras
-                Text(
-                    text = if (offline.isEmpty()) "All $totalCams cameras online"
-                    else "${offline.size} offline: ${offline.joinToString(", ") { friendlyCameraName(it) }}",
-                    color = if (offline.isEmpty()) LiveGreen else AlarmRed,
-                    fontSize = 12.sp,
-                    fontWeight = if (offline.isEmpty()) FontWeight.Normal else FontWeight.Bold,
+fun FrigateHealthCards(stats: FrigateStats?, onRefresh: () -> Unit) {
+    if (stats == null) {
+        ShCard { ShCardTitle("System", "No figures from Frigate yet.") { ShButton("Refresh", onRefresh) } }
+        return
+    }
+    val total = stats.cameraFps.size
+    val offline = stats.offlineCameras
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            StatCard(
+                label = "Cameras",
+                value = "${total - offline.size} of $total",
+                note = if (offline.isEmpty()) "All online" else offline.joinToString(", ") { friendlyCameraName(it) } + " offline",
+                dot = if (offline.isEmpty()) LiveGreen else AlarmRed,
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+            )
+            val free = stats.storageFreeGb
+            val size = stats.storageTotalGb
+            if (free != null && size != null && size > 0) {
+                val used = (((stats.storageUsedGb ?: (size - free)) / size) * 100).toInt().coerceIn(0, 100)
+                StatCard(
+                    label = "Recordings",
+                    value = "$used% full",
+                    note = "${gigabytes(free)} free of ${gigabytes(size)}",
+                    dot = if (used > 95) WarnAmber else LiveGreen,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
             }
         }
+        if (stats.detectorInferenceMs.isNotEmpty()) {
+            ShCard(padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                stats.detectorInferenceMs.forEach { (name, ms) -> SettingLine("Detector ${friendlyLabel(name)}", String.format(Locale.US, "%.1f ms", ms)) }
+            }
+        }
+    }
+}
+
+private fun gigabytes(gb: Double): String =
+    if (gb >= 1000) String.format(Locale.US, "%.1f TB", gb / 1000) else String.format(Locale.US, "%.0f GB", gb)
+
+@Composable
+private fun StatCard(label: String, value: String, note: String, dot: Color, modifier: Modifier) {
+    ShCard(modifier, spacing = 4) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, color = TextMuted, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+        }
+        Text(value, color = TextBright, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Text(note, color = TextMuted, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
 }

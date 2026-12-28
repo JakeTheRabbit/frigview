@@ -7,7 +7,9 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Rational
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -17,24 +19,33 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.flow.MutableStateFlow
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 class MainActivity : FragmentActivity() {
     private val vm: MainViewModel by viewModels()
     private val isInPipModeState = MutableStateFlow(false)
     private val isUnlockedState = MutableStateFlow(true)
+    private var hiddenAtMs = 0L
 
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -53,21 +64,6 @@ class MainActivity : FragmentActivity() {
         ensureNotificationPermissionAndService()
 
         setContent {
-            val darkScheme = darkColorScheme(
-                primary = AccentCyan,
-                onPrimary = PrimaryFg,
-                secondary = ShadcnAccent,
-                onSecondary = TextBright,
-                background = BgDark,
-                surface = PanelDark,
-                surfaceVariant = CardDark,
-                onBackground = TextBright,
-                onSurface = TextBright,
-                onSurfaceVariant = TextMuted,
-                outline = UniFiHairline,
-                error = AlarmRed,
-                onError = Color.White,
-            )
             val unlocked by isUnlockedState.collectAsState()
             val isInPip by isInPipModeState.collectAsState()
 
@@ -77,7 +73,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            MaterialTheme(colorScheme = darkScheme) {
+            FrigViewTheme {
                 if (!unlocked && SettingsRepository.settings.value.biometricLockEnabled) {
                     BiometricLockOverlay(onRequestUnlock = { triggerBiometric() })
                 } else {
@@ -89,6 +85,21 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val locked = SettingsRepository.settings.value.biometricLockEnabled
+        if (locked && hiddenAtMs > 0L && SystemClock.elapsedRealtime() - hiddenAtMs > RELOCK_AFTER_MS) {
+            isUnlockedState.value = false
+        }
+        // Keep camera pictures out of the recent apps list while the app lock is on.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(!locked)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        hiddenAtMs = SystemClock.elapsedRealtime()
     }
 
     private fun triggerBiometric() {
@@ -106,7 +117,7 @@ class MainActivity : FragmentActivity() {
                 .build()
             enterPictureInPictureMode(params)
         }.onFailure {
-            vm.showToast("PiP not supported on this device")
+            vm.showToast("This phone can't show a floating video")
         }
     }
 
@@ -142,6 +153,9 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+/** Long enough to pick a photo or answer a prompt without unlocking again. */
+private const val RELOCK_AFTER_MS = 15_000L
+
 @Composable
 private fun FrigViewRoot(
     vm: MainViewModel,
@@ -159,11 +173,38 @@ private fun FrigViewRoot(
     val scrubTarget by vm.scrubTarget.collectAsState()
     val fullScreenTarget by vm.fullScreenTarget.collectAsState()
     val toast by vm.toast.collectAsState()
+    val cameraFeatures by vm.cameraFeatures.collectAsState()
 
     var tab by remember { mutableIntStateOf(0) }
     val activeSite = settings.activeSite()
     val activeCams = cameras[activeSite.id].orEmpty()
     val activeHa = haState[activeSite.id] ?: HaSecuritySnapshot()
+    val activeAlertCount = remember(settings.pendingAlerts, activeSite.id) {
+        settings.pendingAlerts.count { it.siteId == activeSite.id }
+    }
+
+    // Keeps the wall's streams running behind the other screens, and for a minute after leaving the app.
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(activeSite, activeCams.map { it.subStream }, reconnectEpoch, lifecycle) {
+        lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }.distinctUntilChanged().collectLatest { inFront ->
+            if (inFront) {
+                LivePlayers.keepReady(context, activeSite, activeCams.map { it.subStream }, reconnectEpoch)
+            } else {
+                delay(60_000)
+                LivePlayers.stopAll()
+            }
+        }
+    }
+    DisposableEffect(Unit) { onDispose { LivePlayers.stopAll() } }
+
+    BackHandler(enabled = fullScreenTarget != null || scrubTarget != null || tab != 0) {
+        when {
+            fullScreenTarget != null -> vm.closeFullScreen()
+            scrubTarget != null -> vm.closeScrub()
+            else -> tab = 0
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(BgDark)) {
         when {
@@ -171,14 +212,16 @@ private fun FrigViewRoot(
                 val f = fullScreenTarget!!
                 val fSite = SettingsRepository.siteConfig(f.siteId)
                 val fCam = cameras[f.siteId]?.firstOrNull { it.id == f.camera }
-                    ?: CameraInfo(f.camera, friendlyCameraName(f.camera), "${f.camera}_sub", f.camera, true)
+                    ?: CameraInfo(f.camera, friendlyCameraName(f.camera), "${f.camera}_sub", "${f.camera}_main", true)
                 FullScreenLiveOverlay(
                     site = fSite,
                     camera = fCam,
                     reconnectEpoch = reconnectEpoch,
                     isInPipMode = isInPipMode,
                     onEnterPip = onEnterPip,
-                    onTogglePrivacy = { feature, on -> vm.setCameraPrivacyToggle(f.siteId, f.camera, feature, on) },
+                    startTalking = f.talk,
+                    features = cameraFeatures["${f.siteId}:${f.camera}"].orEmpty(),
+                    onSetFeature = { feature, on -> vm.setCameraFeature(f.siteId, f.camera, feature, on) },
                     onOpenScrub = { vm.openScrub(f.siteId, f.camera) },
                     onToast = { vm.showToast(it) },
                     onClose = { vm.closeFullScreen() },
@@ -208,85 +251,18 @@ private fun FrigViewRoot(
             else -> {
                 Scaffold(
                     containerColor = BgDark,
-                    topBar = { OfflineStatusBanner(settings = settings, online = online) },
-                    bottomBar = {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(BgDark)
-                                .navigationBarsPadding()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            BottomThumbControlBar(
-                                settings = settings,
-                                online = online,
-                                onSwitchSite = { vm.switchSite(it) },
-                                onToggleMode = {
-                                    val next = if (settings.securityMode == SecurityMode.DAY) SecurityMode.NIGHT else SecurityMode.DAY
-                                    vm.setSecurityMode(next)
-                                },
-                                onCycleGrid = {
-                                    val next = when (settings.gridColumns) { 1 -> 2; 2 -> 3; else -> 1 }
-                                    vm.setGridColumns(next)
-                                },
-                                onRefresh = { vm.refreshAllSites() },
-                            )
-
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                color = PanelDark,
-                                border = BorderStroke(1.dp, UniFiHairline),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    val navItems = listOf(
-                                        Triple(0, Icons.Default.GridView, "Live"),
-                                        Triple(2, Icons.Default.AutoAwesome, "Detect"),
-                                        Triple(1, Icons.Default.Security, "HA"),
-                                        Triple(3, Icons.Default.Tune, "Setup"),
-                                    )
-                                    navItems.forEach { (idx, icon, label) ->
-                                        val selected = tab == idx
-                                        val tint = if (selected) TextBright else TextMuted
-                                        Column(
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(7.dp))
-                                                .background(if (selected) ShadcnAccent else Color.Transparent)
-                                                .clickable { tab = idx }
-                                                .padding(vertical = 6.dp),
-                                        ) {
-                                            if (idx == 2 && settings.pendingAlerts.isNotEmpty()) {
-                                                BadgedBox(
-                                                    badge = {
-                                                        Badge(containerColor = AlarmRed, contentColor = Color.White) {
-                                                            Text("${settings.pendingAlerts.size}")
-                                                        }
-                                                    }
-                                                ) { Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp)) }
-                                            } else {
-                                                Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
-                                            }
-                                            Text(
-                                                text = label,
-                                                fontSize = 10.sp,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                                color = tint,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    topBar = {
+                        AppHeader(
+                            title = listOf("FrigView", "Home", "Review", "Settings")[tab],
+                            settings = settings,
+                            online = online,
+                            onSwitchSite = { vm.switchSite(it) },
+                            onToggleMode = {
+                                vm.setSecurityMode(if (settings.securityMode == SecurityMode.DAY) SecurityMode.NIGHT else SecurityMode.DAY)
+                            },
+                        )
                     },
+                    bottomBar = { BottomNav(tab, activeAlertCount) { tab = it } },
                 ) { innerPadding ->
                     Box(Modifier.fillMaxSize().padding(innerPadding)) {
                         when (tab) {
@@ -295,25 +271,18 @@ private fun FrigViewRoot(
                                 cameras = cameras,
                                 events = events,
                                 activeMotion = activeMotion,
-                                siteStats = siteStats,
                                 haState = haState,
-                                online = online,
                                 reconnectEpoch = reconnectEpoch,
                                 onSwitchSite = { vm.switchSite(it) },
-                                onToggleMode = {
-                                    val next = if (settings.securityMode == SecurityMode.DAY) SecurityMode.NIGHT else SecurityMode.DAY
-                                    vm.setSecurityMode(next)
-                                },
-                                onCycleGrid = {
-                                    val next = when (settings.gridColumns) { 1 -> 2; 2 -> 3; else -> 1 }
-                                    vm.setGridColumns(next)
-                                },
+                                onCycleGrid = { vm.setGridColumns(settings.gridColumns % 3 + 1) },
                                 onRefresh = { vm.refreshAllSites() },
                                 onOpenSettings = { tab = 3 },
-                                onOpenDetectTab = { tab = 2 },
+                                onOpenReview = { tab = 2 },
                                 onToggleFloodlights = { vm.toggleFloodlights(it) },
                                 onToggleAlarms = { vm.toggleAlarms(it) },
                                 onToggleFavorite = { sId, cam -> vm.toggleFavoriteCamera(sId, cam) },
+                                onDismissAlert = { vm.dismissAlert(it) },
+                                onTalk = { sId, cam -> vm.openFullScreen(sId, cam, talk = true) },
                                 onOpenScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
                                 onOpenFullScreen = { sId, cam -> vm.openFullScreen(sId, cam) },
                             )
@@ -327,31 +296,29 @@ private fun FrigViewRoot(
                                 onToggleAlarms = { vm.toggleAlarms(activeSite.id) },
                                 onToggleFloodlights = { vm.toggleFloodlights(activeSite.id) },
                                 onToggleIndoorLights = { vm.toggleIndoorLights(activeSite.id) },
-                                onToggleLock = { vm.toggleLock(activeSite.id) },
+                                onSetLock = { vm.setLock(activeSite.id, it) },
                                 onSpeakTts = { msg -> vm.speakCameraTts(activeSite.id, msg) },
+                                onToast = { vm.showToast(it) },
                                 onOpenScrub = { cam, ts -> vm.openScrub(activeSite.id, cam, ts) },
                                 onOpenFullScreen = { cam -> vm.openFullScreen(activeSite.id, cam) },
                             )
-                            2 -> AlertsInboxScreen(
+                            2 -> ReviewScreen(
                                 settings = settings,
-                                cameras = cameras,
                                 onScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
-                                onMarkKnownAlert = { alert, lbl, plate, notify ->
-                                    vm.markKnownFromAlert(alert, lbl, plate, notify)
-                                },
-                                onMarkKnownEvent = { ev, lbl, plate, notify ->
-                                    vm.markKnownFromEvent(ev, lbl, plate, notify)
-                                },
+                                onMarkKnownAlert = vm::markKnownFromAlert,
+                                onMarkKnownEvent = vm::markKnownFromEvent,
                                 onToggleRetain = { ev, cb -> vm.toggleEventRetain(ev, cb) },
                                 onDeleteEvent = { ev, cb -> vm.deleteEvent(ev, cb) },
                                 onSnooze = { mins -> vm.snoozeAlerts(mins) },
+                                onSilenceCamera = { sId, cam, mins -> vm.silenceCamera(sId, cam, mins) },
                                 onDismiss = { vm.dismissAlert(it) },
-                                onDismissAll = { vm.dismissAllAlerts() },
+                                onDismissAll = { vm.dismissAllAlerts(activeSite.id) },
                                 onToast = { vm.showToast(it) },
                             )
                             3 -> SettingsScreen(
                                 settings = settings,
                                 cameras = cameras,
+                                cameraFeatures = cameraFeatures,
                                 siteStats = siteStats,
                                 onRefreshStats = { vm.refreshStats(it) },
                                 onAddSite = { vm.addSite(it) },
@@ -360,13 +327,14 @@ private fun FrigViewRoot(
                                 onToggleAutoTop = { vm.toggleAutoBringToTop() },
                                 onToggleBiometric = { vm.toggleBiometricLock(it) },
                                 onMoveCameraOrder = { sId, cam, delta -> vm.moveCameraOrder(sId, cam, delta) },
-                                onTogglePrivacy = { sId, cam, feat, on -> vm.setCameraPrivacyToggle(sId, cam, feat, on) },
+                                onSetFeature = { sId, cam, feat, on -> vm.setCameraFeature(sId, cam, feat, on) },
                                 onImportConfig = { vm.importConfigJson(it) },
                                 onUpdateNotif = { vm.updateNotifPrefs(it) },
+                                onSilenceCamera = { sId, cam, mins -> vm.silenceCamera(sId, cam, mins) },
                                 onAddPlate = { p, l -> vm.addAllowedPlate(p, l) },
                                 onRemovePlate = { vm.removeAllowedPlate(it) },
                                 onCaptureParked = { sId, cam, lbl -> vm.captureParkedCar(sId, cam, lbl) },
-                                onImportPhoto = { uri, lbl -> vm.importCarPhoto(uri, lbl) },
+                                onImportPhoto = { uri, lbl, plate -> vm.importCarPhoto(uri, lbl, plate) },
                                 onRemoveCar = { vm.removeAllowedCar(it) },
                                 onToast = { vm.showToast(it) },
                             )
@@ -379,20 +347,54 @@ private fun FrigViewRoot(
         if (toast != null && !isInPipMode) {
             Surface(
                 color = CardDark,
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, UniFiHairline),
                 shadowElevation = 6.dp,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 128.dp, start = 20.dp, end = 20.dp),
+                    .navigationBarsPadding()
+                    .padding(bottom = 84.dp, start = 20.dp, end = 20.dp),
             ) {
                 Text(
                     text = toast!!,
                     color = TextBright,
-                    fontSize = 12.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomNav(tab: Int, alertCount: Int, onSelect: (Int) -> Unit) {
+    Column(Modifier.fillMaxWidth().background(PanelDark)) {
+        ShDivider()
+        Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 4.dp)) {
+            listOf(
+                Triple(0, Icons.Outlined.Videocam, "Live"),
+                Triple(2, Icons.Outlined.Notifications, "Review"),
+                Triple(1, Icons.Outlined.Home, "Home"),
+                Triple(3, Icons.Outlined.Settings, "Settings"),
+            ).forEach { (idx, icon, label) ->
+                val tint = if (tab == idx) TextBright else TextMuted
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Tab) { onSelect(idx) }
+                        .padding(vertical = 8.dp),
+                ) {
+                    BadgedBox(
+                        badge = {
+                            if (idx == 2 && alertCount > 0) Badge(containerColor = AlarmRed, contentColor = BgDark) { Text("$alertCount") }
+                        },
+                    ) { Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(21.dp)) }
+                    Text(label, color = tint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
             }
         }
     }
