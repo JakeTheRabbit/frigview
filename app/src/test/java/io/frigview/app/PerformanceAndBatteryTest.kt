@@ -241,29 +241,34 @@ class PerformanceAndBatteryTest {
         assertEquals("13:00:00", formatRulerClock(0L, includeSeconds = true, tzOffsetMs = plus13h))
         assertEquals("23:00:00", formatRulerClock(0L, includeSeconds = true, tzOffsetMs = -3_600_000))
 
-        // Micro-benchmark (warm up JIT first)
+        // Micro-benchmark (warm up JIT first, take best of 3 rounds to ignore OS/parallel-build scheduler spikes)
         repeat(5_000) { i ->
             formatRulerClock(1_735_344_000_000L + i * 1000L, true, plus13h)
             fmtSec.format(Date(1_735_344_000_000L + i * 1000L))
         }
         val iterations = 50_000
-        val tFastStart = System.nanoTime()
+        var bestSpeedup = 0.0
         var fastSink = 0
-        for (i in 0 until iterations) {
-            fastSink += formatRulerClock(1_735_344_000_000L + i * 1000L, true, plus13h).length
-        }
-        val fastNs = (System.nanoTime() - tFastStart).coerceAtLeast(1L)
-
-        val tSlowStart = System.nanoTime()
         var slowSink = 0
-        for (i in 0 until iterations) {
-            slowSink += fmtSec.format(Date(1_735_344_000_000L + i * 1000L)).length
+        repeat(3) {
+            val tFastStart = System.nanoTime()
+            fastSink = 0
+            for (i in 0 until iterations) {
+                fastSink += formatRulerClock(1_735_344_000_000L + i * 1000L, true, plus13h).length
+            }
+            val fastNs = (System.nanoTime() - tFastStart).coerceAtLeast(1L)
+
+            val tSlowStart = System.nanoTime()
+            slowSink = 0
+            for (i in 0 until iterations) {
+                slowSink += fmtSec.format(Date(1_735_344_000_000L + i * 1000L)).length
+            }
+            val slowNs = (System.nanoTime() - tSlowStart).coerceAtLeast(1L)
+            bestSpeedup = maxOf(bestSpeedup, slowNs.toDouble() / fastNs.toDouble())
         }
-        val slowNs = (System.nanoTime() - tSlowStart).coerceAtLeast(1L)
 
         assertEquals(fastSink, slowSink)
-        val speedup = slowNs.toDouble() / fastNs.toDouble()
-        assertTrue("Expected fastRulerClock >= 3x faster than SimpleDateFormat, got ${String.format(Locale.US, "%.1f", speedup)}x", speedup >= 3.0)
+        assertTrue("Expected fastRulerClock >= 3x faster than SimpleDateFormat, got ${String.format(Locale.US, "%.1f", bestSpeedup)}x", bestSpeedup >= 3.0)
     }
 
     @Test

@@ -36,9 +36,20 @@ data class SiteConfig(
     val floodlightsEntity: String = "",
     val indoorLightsEntity: String = "",
     val lockEntity: String = "",
+    val lockEntityLabel: String = "Front door",
+    val secondLockEntity: String = "",
+    val secondLockEntityLabel: String = "Entrance door",
     val alarmPanelEntity: String = "",
     val ttsScriptEntity: String = "",
     val outdoorCameras: List<String> = emptyList(),
+    /** Cameras explicitly picked for the zero-scroll Home console (empty = outdoor cameras). */
+    val homeCameras: List<String> = emptyList(),
+    /** Per-camera relative size on the Home console ("SMALL", "NORMAL", "BIG", "WIDE"). */
+    val homeCameraSizes: Map<String, String> = emptyMap(),
+    /** Optional per-camera Home Assistant light/floodlight entities (cameraId -> entity_id). */
+    val cameraLightEntities: Map<String, String> = emptyMap(),
+    /** Optional per-camera Home Assistant siren entities (cameraId -> entity_id). */
+    val cameraSirenEntities: Map<String, String> = emptyMap(),
     val notificationsEnabled: Boolean = true,
     /** Camera passwords that Frigate only knows by name, such as FRIGATE_CAM_PASS. Used for talking. */
     val cameraPasswords: Map<String, String> = emptyMap(),
@@ -54,6 +65,7 @@ data class CameraInfo(
     val mainStream: String,
     val isOutdoor: Boolean,
     val groups: List<String> = emptyList(),
+    val zones: List<String> = emptyList(),
     val hasPtz: Boolean = false,
     val features: Map<String, Boolean> = emptyMap(),
     /** The camera's own network address, when Frigate gives it. */
@@ -72,6 +84,9 @@ data class HaSecuritySnapshot(
     val floodlightsOn: Boolean = false,
     val indoorLightsOn: Boolean = false,
     val lockLocked: Boolean? = null,
+    val secondLockLocked: Boolean? = null,
+    val cameraLightsOn: Map<String, Boolean> = emptyMap(),
+    val cameraSirensOn: Map<String, Boolean> = emptyMap(),
     val alarmPanelState: String? = null,
     val busy: Boolean = false,
 )
@@ -181,6 +196,7 @@ data class AppSettings(
     val pendingAlerts: List<PendingAlert> = emptyList(),
     val biometricLockEnabled: Boolean = false,
     val favoriteCameras: List<String> = emptyList(), // "siteId:cameraId"
+    val hiddenCameras: Set<String> = emptySet(), // "siteId:cameraId" hidden from main live view
     val customCameraOrder: Map<String, List<String>> = emptyMap(), // siteId -> ordered cameraIds
 ) {
     fun activeSite(): SiteConfig =

@@ -43,6 +43,7 @@ private val KINDS = listOf(
 @Composable
 fun ReviewScreen(
     settings: AppSettings,
+    cameras: List<CameraInfo>,
     onScrub: (String, String, Long) -> Unit,
     onMarkKnownAlert: (PendingAlert, String, String?, Boolean, Boolean) -> Unit,
     onMarkKnownEvent: (FrigateEvent, String, String?, Boolean, Boolean) -> Unit,
@@ -58,10 +59,26 @@ fun ReviewScreen(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val site = settings.activeSite()
-    val alerts = remember(settings.pendingAlerts, site.id) {
+    val allSiteAlerts = remember(settings.pendingAlerts, site.id) {
         settings.pendingAlerts.filter { it.siteId == site.id }
     }
-    var page by remember(site.id) { mutableIntStateOf(if (alerts.isEmpty()) 1 else 0) }
+    var page by remember(site.id) { mutableIntStateOf(if (allSiteAlerts.isEmpty()) 1 else 0) }
+
+    var selectedCamera by remember(site.id) { mutableStateOf<String?>(null) }
+    var selectedArea by remember(site.id) { mutableStateOf<ReviewAreaOption?>(null) }
+    var cameraMenuOpen by remember { mutableStateOf(false) }
+    var areaMenuOpen by remember { mutableStateOf(false) }
+
+    val areaOptions = remember(cameras) { reviewAreaOptions(cameras) }
+    if (selectedCamera != null && cameras.isNotEmpty() && cameras.none { it.id == selectedCamera }) {
+        selectedCamera = null
+    }
+    if (selectedArea != null && selectedArea !in areaOptions) {
+        selectedArea = null
+    }
+    val alerts = remember(allSiteAlerts, cameras, selectedCamera, selectedArea) {
+        filterAlertsByCameraAndArea(allSiteAlerts, cameras, selectedCamera, selectedArea)
+    }
 
     var text by remember(site.id) { mutableStateOf("") }
     var query by remember(site.id) { mutableStateOf("") }
@@ -79,11 +96,24 @@ fun ReviewScreen(
     var silencing by remember { mutableStateOf<PendingAlert?>(null) }
 
     // Keyed, so changing a filter or switching sites cancels the older search instead of racing it.
-    LaunchedEffect(page, site.id, kind, days, query, reload) {
+    LaunchedEffect(page, site.id, kind, days, query, reload, selectedCamera, selectedArea, cameras) {
         if (page != 1) return@LaunchedEffect
+        val resolved = resolveEventQueryFilters(cameras, selectedCamera, selectedArea)
+        if (resolved == null) {
+            found = emptyList()
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         val after = System.currentTimeMillis() / 1000L - days * 86_400L
-        val raw = FrigateApi.searchEvents(site = site, labels = listOfNotNull(kind), afterSec = after, limit = 80)
+        val raw = FrigateApi.searchEvents(
+            site = site,
+            cameras = resolved.first,
+            labels = listOfNotNull(kind),
+            zones = resolved.second,
+            afterSec = after,
+            limit = 80,
+        )
         val q = query.trim()
         found = if (q.isEmpty()) raw else raw.filter { ev ->
             (listOf(ev.camera, friendlyCameraName(ev.camera), ev.label, ev.subLabel, ev.plate, ev.description) + ev.zones)
@@ -109,8 +139,8 @@ fun ReviewScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ShTabs(listOf(if (alerts.isEmpty()) "Alerts" else "Alerts  ${alerts.size}", "Everything"), page, Modifier.weight(1f)) { page = it }
-            if (page == 0 && alerts.isNotEmpty()) {
+            ShTabs(listOf(if (allSiteAlerts.isEmpty()) "Alerts" else "Alerts  ${allSiteAlerts.size}", "Everything"), page, Modifier.weight(1f)) { page = it }
+            if (page == 0 && allSiteAlerts.isNotEmpty()) {
                 ShIconButton(Icons.Outlined.DoneAll, "Clear all ${site.name} alerts", { clearing = true })
             }
             val left = ((settings.notifPrefs.snoozeUntilEpochSec - System.currentTimeMillis() / 1000L) / 60L).coerceAtLeast(0L)
@@ -122,6 +152,64 @@ fun ReviewScreen(
             )
         }
 
+        // Camera & Area filter bar (applies to both Alerts and Everything)
+        if (cameras.isNotEmpty() || areaOptions.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (cameras.isNotEmpty()) {
+                    item {
+                        val camLabel = selectedCamera?.let { id ->
+                            cameras.firstOrNull { it.id == id }?.label ?: friendlyCameraName(id)
+                        } ?: "All cameras"
+                        Box {
+                            UniFiFilterPill("$camLabel ▾", selectedCamera != null) { cameraMenuOpen = true }
+                            DropdownMenu(cameraMenuOpen, { cameraMenuOpen = false }, containerColor = PanelDark) {
+                                DropdownMenuItem(
+                                    text = { Text("All cameras", color = if (selectedCamera == null) LiveGreen else TextBright, fontSize = 14.sp) },
+                                    onClick = { selectedCamera = null; cameraMenuOpen = false },
+                                )
+                                cameras.forEach { cam ->
+                                    DropdownMenuItem(
+                                        text = { Text(cam.label, color = if (selectedCamera == cam.id) LiveGreen else TextBright, fontSize = 14.sp) },
+                                        onClick = { selectedCamera = cam.id; cameraMenuOpen = false },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (areaOptions.isNotEmpty()) {
+                    item {
+                        Box {
+                            UniFiFilterPill("${selectedArea?.label ?: "All areas"} ▾", selectedArea != null) { areaMenuOpen = true }
+                            DropdownMenu(areaMenuOpen, { areaMenuOpen = false }, containerColor = PanelDark) {
+                                DropdownMenuItem(
+                                    text = { Text("All areas", color = if (selectedArea == null) LiveGreen else TextBright, fontSize = 14.sp) },
+                                    onClick = { selectedArea = null; areaMenuOpen = false },
+                                )
+                                areaOptions.forEach { opt ->
+                                    DropdownMenuItem(
+                                        text = { Text(opt.label, color = if (selectedArea == opt) LiveGreen else TextBright, fontSize = 14.sp) },
+                                        onClick = { selectedArea = opt; areaMenuOpen = false },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (selectedCamera != null || selectedArea != null) {
+                    item {
+                        UniFiFilterPill("Clear ✕", false) {
+                            selectedCamera = null
+                            selectedArea = null
+                        }
+                    }
+                }
+            }
+        }
+
         if (page == 1) {
             ShField(
                 label = null,
@@ -131,10 +219,10 @@ fun ReviewScreen(
                 leadingIcon = Icons.Outlined.Search,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { query = text; defaultKeyboardAction(ImeAction.Done) }),
-                modifier = Modifier.padding(horizontal = 16.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 item {
@@ -150,7 +238,13 @@ fun ReviewScreen(
         }
 
         if (page == 0 && alerts.isEmpty()) {
-            EmptyState(Icons.Outlined.CheckCircle, "All caught up at ${site.name}", "New ${site.name} alerts appear here. Swipe any alert left or right to dismiss it.")
+            if (allSiteAlerts.isNotEmpty() && (selectedCamera != null || selectedArea != null)) {
+                EmptyState(Icons.Outlined.FilterAlt, "No alerts match this filter", "There are ${allSiteAlerts.size} alerts on other cameras or areas at ${site.name}.") {
+                    ShButton("Clear filters", { selectedCamera = null; selectedArea = null }, variant = ShVariant.Primary)
+                }
+            } else {
+                EmptyState(Icons.Outlined.CheckCircle, "All caught up at ${site.name}", "New ${site.name} alerts appear here. Swipe any alert left or right to dismiss it.")
+            }
         } else if (page == 0) {
             LazyColumn(
                 contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 20.dp),
@@ -248,7 +342,7 @@ fun ReviewScreen(
     if (clearing) {
         ConfirmDialog(
             "Clear ${site.name} alerts?",
-            "This dismisses ${alerts.size} alerts for ${site.name}. Other sites and Frigate recordings aren't touched.",
+            "This dismisses ${allSiteAlerts.size} alerts for ${site.name}. Other sites and Frigate recordings aren't touched.",
             "Clear all",
             onDismiss = { clearing = false },
             onConfirm = onDismissAll,

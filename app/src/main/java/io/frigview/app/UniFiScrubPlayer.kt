@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.view.LayoutInflater
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -115,15 +116,15 @@ fun SplitScrubOverlay(
     var windowStart by remember(target) { mutableStateOf(initWindow.first) }
     var windowEnd by remember(target) { mutableStateOf(initWindow.second) }
 
-    var splitMode by remember { mutableStateOf(true) }
+    var videoFocus by remember(target.camera) { mutableStateOf(ScrubVideoFocus.SPLIT) }
     var multiCamSync by remember { mutableStateOf(false) }
-    var maximized by remember { mutableStateOf(false) }
     var activeSubTab by remember { mutableStateOf(ScrubSubTab.TIMELINE) }
     var showDateTimePicker by remember { mutableStateOf(false) }
     var vodMuted by remember { mutableStateOf(true) }
     var lprQuery by remember { mutableStateOf("") }
 
     var segments by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf<List<RecordingSegment>>(emptyList()) }
+    var timelineSegments by remember(site.id, target.camera) { mutableStateOf<List<RecordingSegment>>(emptyList()) }
     var windowEvents by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf<List<FrigateEvent>>(emptyList()) }
     var dayEvents by remember(site.id, target.camera) { mutableStateOf<List<FrigateEvent>>(emptyList()) }
     var segmentsLoaded by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf(false) }
@@ -139,6 +140,7 @@ fun SplitScrubOverlay(
     // Parked where nothing was recorded. The player can only sit on a clip, so its position is ignored.
     var inGap by remember(target) { mutableStateOf(false) }
     var lastLiveSeekWallMs by remember { mutableLongStateOf(0L) }
+    var ignorePlayerPosUntilWallMs by remember { mutableLongStateOf(0L) }
     var vodBuffering by remember { mutableStateOf(true) }
     var vodError by remember { mutableStateOf<String?>(null) }
     var isPlaying by remember { mutableStateOf(true) }
@@ -146,17 +148,17 @@ fun SplitScrubOverlay(
     // Opened so soon that Frigate hasn't saved the video yet.
     var beingSaved by remember(target) { mutableStateOf(false) }
 
-    var zoomIndex by remember { mutableIntStateOf(0) }
+    var zoomIndex by remember { mutableIntStateOf(DEFAULT_SCRUB_ZOOM_INDEX) }
     var exportStartMs by remember(target.camera) { mutableStateOf<Long?>(null) }
     var exportEndMs by remember(target.camera) { mutableStateOf<Long?>(null) }
     var exportIncludeAudio by remember { mutableStateOf(true) }
-    var showClipTools by remember(target.camera) { mutableStateOf(false) }
 
     LaunchedEffect(target) {
         val from = target.centerEpochSec
         // Up to and including what set the alert off, which starts a few seconds in.
         val until = from + 8L
         while (System.currentTimeMillis() / 1000L - from < 90L) {
+            if (kotlin.math.abs(currentEpochMs / 1000L - from) > 15L) break
             val saved = FrigateApi.fetchSegments(site, target.camera, from - 10L, until + 10L).any { it.endMs >= until * 1000L }
             if (saved && !beingSaved) break
             if (saved) {
@@ -184,6 +186,7 @@ fun SplitScrubOverlay(
         }
         loadFailed = false
         segments = found
+        segmentsLoaded = true
         windowEvents = FrigateApi.searchEvents(
             site = site,
             cameras = listOf(target.camera),
@@ -191,19 +194,26 @@ fun SplitScrubOverlay(
             beforeSec = windowEnd,
             limit = 120,
         ).sortedByDescending { it.startTime }
-        segmentsLoaded = true
     }
 
-    // Fetch 48-hour events for Motion / People / Vehicles / LPR tabs
-    LaunchedEffect(site.id, target.camera) {
+    // Fetch 48-hour events for full-day timeline + Motion / People / Vehicles / LPR tabs
+    val anchorDayBucket = (currentEpochMs / 1000L) / 21_600L // refreshes if user jumps >6h into another day
+    LaunchedEffect(site.id, target.camera, anchorDayBucket) {
         FrigateApi.ensureLogin(site)
-        val after48h = System.currentTimeMillis() / 1000L - 172_800L
+        val nowSec = System.currentTimeMillis() / 1000L
+        val anchorSec = (currentEpochMs / 1000L).coerceAtMost(nowSec)
+        val afterSec = (anchorSec - 108_000L).coerceAtLeast(0L) // 30h behind anchor
+        val beforeSec = minOf(nowSec, anchorSec + 43_200L)       // up to 12h ahead of anchor (clamped to now)
         dayEvents = FrigateApi.searchEvents(
             site = site,
             cameras = listOf(target.camera),
-            afterSec = after48h,
-            limit = 120,
+            afterSec = afterSec,
+            beforeSec = beforeSec,
+            limit = 260,
         ).sortedByDescending { it.startTime }
+        // Load full-day recording segments for the wide timeline spine without inflating the 2h HLS VOD playlist.
+        val wideSegs = FrigateApi.fetchSegmentsOrNull(site, target.camera, afterSec, beforeSec)
+        if (wideSegs != null) timelineSegments = wideSegs
     }
 
     // Loads the footage around the finger once it slows down, without waiting for it to let go.
@@ -229,9 +239,11 @@ fun SplitScrubOverlay(
     LaunchedEffect(segmentsLoaded, vodPlayer) {
         if (segmentsLoaded && !outside && !beingSaved) inGap = inRecordingGap(currentEpochMs, segments, System.currentTimeMillis())
         if (inGap) vodPlayer.pause()
-        if (segmentsLoaded && segments.isNotEmpty() && !outside) {
+        if (segmentsLoaded && segments.isNotEmpty() && !outside && !inGap) {
+            ignorePlayerPosUntilWallMs = System.currentTimeMillis() + 900L
             val mapped = epochMsToVodMs(currentEpochMs, windowStart, segments, vodPlayer.duration)
             vodPlayer.seekTo(mapped)
+            if (isPlaying) vodPlayer.play()
         }
     }
 
@@ -239,10 +251,21 @@ fun SplitScrubOverlay(
         vodError = null
         vodBuffering = vodPlayer.playbackState != Player.STATE_READY
         var tries = 0
+        var alignedOnReady = false
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 vodBuffering = (state == Player.STATE_BUFFERING)
-                if (state == Player.STATE_READY) vodError = null
+                if (state == Player.STATE_READY) {
+                    vodError = null
+                    if (!alignedOnReady && segmentsLoaded && segments.isNotEmpty() && !outside && !inGap && !dragging) {
+                        alignedOnReady = true
+                        val actualEpoch = vodMsToEpochMs(vodPlayer.currentPosition.coerceAtLeast(0L), windowStart, segments, vodPlayer.duration)
+                        if (kotlin.math.abs(actualEpoch - currentEpochMs) > 2500L) {
+                            ignorePlayerPosUntilWallMs = System.currentTimeMillis() + 800L
+                            vodPlayer.seekTo(epochMsToVodMs(currentEpochMs, windowStart, segments, vodPlayer.duration))
+                        }
+                    }
+                }
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -308,7 +331,8 @@ fun SplitScrubOverlay(
 
     LaunchedEffect(vodPlayer, segments) {
         while (true) {
-            if (!dragging && !inGap && !beingSaved && segmentsLoaded && vodPlayer.playbackState == Player.STATE_READY) {
+            val nowWall = System.currentTimeMillis()
+            if (!dragging && nowWall >= ignorePlayerPosUntilWallMs && !inGap && !beingSaved && segmentsLoaded && vodPlayer.playbackState == Player.STATE_READY) {
                 val pos = vodPlayer.currentPosition.coerceAtLeast(0L)
                 currentEpochMs = vodMsToEpochMs(pos, windowStart, segments, vodPlayer.duration)
                 isPlaying = vodPlayer.isPlaying
@@ -320,7 +344,9 @@ fun SplitScrubOverlay(
     fun jumpToEpochMs(epochMs: Long, isDrag: Boolean) {
         val nowMs = System.currentTimeMillis()
         val clampedEpochMs = epochMs.coerceAtMost(nowMs - 3000L).coerceAtLeast(0L)
+        beingSaved = false
         currentEpochMs = clampedEpochMs
+        ignorePlayerPosUntilWallMs = nowMs + if (isDrag) 600L else 1000L
         val epochSec = clampedEpochMs / 1000L
 
         if (!isDrag && (epochSec < windowStart + 5L || epochSec > windowEnd - 5L)) {
@@ -344,7 +370,7 @@ fun SplitScrubOverlay(
         if (wasInGap && isPlaying) (listOf(vodPlayer) + extraSyncPlayers.map { it.second }).forEach { it.play() }
 
         val nowWall = System.currentTimeMillis()
-        if (isDrag && nowWall - lastLiveSeekWallMs < 180L) return
+        if (isDrag && nowWall - lastLiveSeekWallMs < 120L) return
         lastLiveSeekWallMs = nowWall
 
         val vodMs = epochMsToVodMs(clampedEpochMs, windowStart, segments, vodPlayer.duration)
@@ -355,8 +381,6 @@ fun SplitScrubOverlay(
             it.second.seekTo(epochMsToVodMs(clampedEpochMs, windowStart, syncSegments[it.first].orEmpty(), it.second.duration))
         }
     }
-
-    fun step(deltaMs: Long) = jumpToEpochMs(stepOverGap(currentEpochMs, currentEpochMs + deltaMs, segments), false)
 
     fun selectAndJumpToEvent(ev: FrigateEvent) {
         val sMs = ((ev.startTime - 2.0) * 1000.0).toLong().coerceAtLeast(0L)
@@ -391,7 +415,11 @@ fun SplitScrubOverlay(
     }
 
     val currentEpochSec = currentEpochMs / 1000L
-    val zoomLabel = VERTICAL_ZOOM_SPANS_MS[zoomIndex].second
+    val zoom = scrubZoomLevel(zoomIndex)
+    val zoomLabel = zoom.label
+    val canZoomOut = zoomIndex > 0
+    val canZoomIn = zoomIndex < SCRUB_ZOOM_LEVELS.lastIndex
+    val displaySegments = if (timelineSegments.isNotEmpty()) timelineSegments else segments
 
     if (isInPipMode) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -407,7 +435,12 @@ fun SplitScrubOverlay(
         return
     }
 
-    // Video Viewport (Split Scrub+Live TOP/BOTTOM by default, or Single Scrub, or Sync 4x)
+    val isFocused = videoFocus != ScrubVideoFocus.SPLIT && !multiCamSync
+    BackHandler(enabled = isFocused) {
+        videoFocus = ScrubVideoFocus.SPLIT
+    }
+
+    // Video Viewport (Split Recorded+Live by default, double-tap either to maximize, or Sync 4x)
     val videoPane: @Composable BoxScope.() -> Unit = {
         when {
             multiCamSync && extraSyncPlayers.isNotEmpty() -> {
@@ -440,7 +473,15 @@ fun SplitScrubOverlay(
             else -> {
                 val clip: @Composable (Modifier) -> Unit = { m ->
                     Box(m.background(Color.Black)) {
-                        ZoomableBox(modifier = Modifier.fillMaxSize()) {
+                        ZoomableBox(
+                            modifier = Modifier.fillMaxSize(),
+                            onDoubleTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val next = toggleScrubVideoFocus(videoFocus, ScrubVideoFocus.RECORDED)
+                                videoFocus = next
+                                if (next == ScrubVideoFocus.RECORDED) activeSubTab = ScrubSubTab.TIMELINE
+                            },
+                        ) {
                             AndroidView(
                                 factory = { ctx ->
                                     (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null) as PlayerView).apply {
@@ -471,12 +512,21 @@ fun SplitScrubOverlay(
                         } else if (vodBuffering) {
                             CircularProgressIndicator(modifier = Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp, color = AccentCyan)
                         }
-                        if (splitMode) PictureTag("Recorded", Modifier.align(Alignment.BottomStart).padding(6.dp))
+                        PictureTag(
+                            if (videoFocus == ScrubVideoFocus.RECORDED) "Recorded · 2× tap to split" else "Recorded",
+                            Modifier.align(Alignment.BottomStart).padding(6.dp),
+                        )
                     }
                 }
                 val live: @Composable (Modifier) -> Unit = { m ->
                     Box(m.background(Color.Black)) {
-                        ZoomableBox(modifier = Modifier.fillMaxSize(), onDoubleTap = { onOpenFullScreen(target.camera) }) {
+                        ZoomableBox(
+                            modifier = Modifier.fillMaxSize(),
+                            onDoubleTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                videoFocus = toggleScrubVideoFocus(videoFocus, ScrubVideoFocus.LIVE)
+                            },
+                        ) {
                             LiveCameraPlayer(
                                 site = site,
                                 streamName = activeCamInfo.subStream,
@@ -487,20 +537,20 @@ fun SplitScrubOverlay(
                                 snapshotCameraId = target.camera,
                             )
                         }
-                        PictureTag("Live", Modifier.align(Alignment.BottomEnd).padding(6.dp), dot = LiveGreen)
+                        PictureTag(
+                            if (videoFocus == ScrubVideoFocus.LIVE) "Live · 2× tap to split" else "Live",
+                            Modifier.align(Alignment.BottomEnd).padding(6.dp),
+                            dot = LiveGreen,
+                        )
                     }
                 }
-                // Only the live half comes and goes, so switching never reloads the clip.
-                if (maximized && !isLandscape) {
-                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        clip(Modifier.weight(1f).fillMaxWidth())
-                        if (splitMode) live(Modifier.weight(1f).fillMaxWidth())
-                    }
-                } else {
-                    Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                when (videoFocus) {
+                    ScrubVideoFocus.SPLIT -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         clip(Modifier.weight(1f).fillMaxHeight())
-                        if (splitMode) live(Modifier.weight(1f).fillMaxHeight())
+                        live(Modifier.weight(1f).fillMaxHeight())
                     }
+                    ScrubVideoFocus.RECORDED -> clip(Modifier.fillMaxSize())
+                    ScrubVideoFocus.LIVE -> live(Modifier.fillMaxSize())
                 }
             }
         }
@@ -545,7 +595,9 @@ fun SplitScrubOverlay(
                     }
                 }
             }
-            PictureTag(formatDayClock(currentEpochSec), Modifier.align(Alignment.TopEnd).padding(8.dp))
+            if (videoFocus != ScrubVideoFocus.LIVE) {
+                PictureTag(formatDayClock(currentEpochSec), Modifier.align(Alignment.TopEnd).padding(8.dp))
+            }
         }
     }
 
@@ -557,7 +609,7 @@ fun SplitScrubOverlay(
                     site = site,
                     currentEpochMs = currentEpochMs,
                     zoomIndex = zoomIndex,
-                    segments = segments,
+                    segments = displaySegments,
                     events = (windowEvents + dayEvents).distinctBy { it.id },
                     selectionStartMs = exportStartMs,
                     selectionEndMs = exportEndMs,
@@ -567,26 +619,87 @@ fun SplitScrubOverlay(
                     },
                     onSelectEvent = { ev -> selectAndJumpToEvent(ev) },
                     onPinchZoom = { factor ->
-                        if (factor > 1.08f && zoomIndex < VERTICAL_ZOOM_SPANS_MS.lastIndex) zoomIndex++
-                        else if (factor < 0.92f && zoomIndex > 0) zoomIndex--
+                        if (factor > 1.06f && zoomIndex < SCRUB_ZOOM_LEVELS.lastIndex) zoomIndex++
+                        else if (factor < 0.94f && zoomIndex > 0) zoomIndex--
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
-                ShButton(
-                    shortDayFmt.format(Date(currentEpochMs)),
-                    { showDateTimePicker = true },
-                    Modifier.align(Alignment.BottomStart).padding(10.dp).background(BgDark, RoundedCornerShape(8.dp)),
-                    icon = Icons.Default.CalendarMonth,
-                )
-                ShButton(
-                    "Now",
-                    {
-                        jumpToEpochMs(System.currentTimeMillis() - 8000L, false)
-                        setAllPlaying(true)
-                    },
-                    Modifier.align(Alignment.BottomEnd).padding(10.dp),
-                    ShVariant.Primary,
-                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ShButton(
+                        shortDayFmt.format(Date(currentEpochMs)),
+                        { showDateTimePicker = true },
+                        Modifier.background(BgDark, RoundedCornerShape(8.dp)),
+                        icon = Icons.Default.CalendarMonth,
+                    )
+                    // 1-tap timeline zoom out (up to 24h) / zoom in (down to 5s)
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(PanelDark)
+                            .border(1.dp, UniFiHairline, RoundedCornerShape(8.dp)),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clickable(enabled = canZoomOut) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    zoomIndex = (zoomIndex - 1).coerceAtLeast(0)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.Remove,
+                                contentDescription = "Zoom out timeline",
+                                tint = if (canZoomOut) TextBright else TextMuted.copy(alpha = 0.35f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Text(
+                            text = zoomLabel,
+                            color = TextBright,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    zoomIndex = if (zoomIndex == 0) DEFAULT_SCRUB_ZOOM_INDEX else 0
+                                }
+                                .padding(horizontal = 6.dp),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clickable(enabled = canZoomIn) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    zoomIndex = (zoomIndex + 1).coerceAtMost(SCRUB_ZOOM_LEVELS.lastIndex)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = "Zoom in timeline",
+                                tint = if (canZoomIn) TextBright else TextMuted.copy(alpha = 0.35f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    ShButton(
+                        "Now",
+                        {
+                            jumpToEpochMs(System.currentTimeMillis() - 8000L, false)
+                            setAllPlaying(true)
+                        },
+                        variant = ShVariant.Primary,
+                    )
+                }
             }
 
             ScrubSubTab.MOTION, ScrubSubTab.PEOPLE, ScrubSubTab.VEHICLES -> {
@@ -703,10 +816,7 @@ fun SplitScrubOverlay(
         }
     }
 
-    fun clipRange(): Pair<Long, Long> {
-        val s = exportStartMs?.div(1000L) ?: (currentEpochSec - 15)
-        return s to (exportEndMs?.div(1000L) ?: (s + 60))
-    }
+    fun clipRange(): Pair<Long, Long> = computeClipRangeSec(currentEpochMs, exportStartMs, exportEndMs)
 
     val tabs: @Composable () -> Unit = {
         ShTabs(ScrubSubTab.entries.map { it.label }, activeSubTab.ordinal, Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
@@ -714,89 +824,228 @@ fun SplitScrubOverlay(
         }
     }
 
-    val clipBarVisible = showClipTools || exportStartMs != null || exportEndMs != null
-    val bottomDeck: @Composable ColumnScope.() -> Unit = {
-        if (clipBarVisible) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                item {
-                    UniFiFilterPill(exportStartMs?.let { "Start ${formatPreciseTime(it, false)}" } ?: "Start here", exportStartMs != null) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        exportStartMs = currentEpochMs
-                        if (exportEndMs != null && exportEndMs!! <= currentEpochMs) exportEndMs = currentEpochMs + 30_000L
-                    }
-                }
-                item {
-                    UniFiFilterPill(exportEndMs?.let { "End ${formatPreciseTime(it, false)}" } ?: "End here", exportEndMs != null) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        exportEndMs = currentEpochMs
-                        if (exportStartMs != null && exportStartMs!! >= currentEpochMs) exportStartMs = (currentEpochMs - 30_000L).coerceAtLeast(0L)
-                    }
-                }
-                item { UniFiFilterPill("‹", false) { setAllPlaying(false); step(-100L) } }
-                item { UniFiFilterPill("›", false) { setAllPlaying(false); step(100L) } }
-                item { UniFiFilterPill(if (exportIncludeAudio) "Audio ON" else "Silent", false) { exportIncludeAudio = !exportIncludeAudio } }
-                item {
-                    UniFiFilterPill("Save", true) {
-                        val (s, e) = clipRange()
-                        scope.launch {
-                            onToast("Saving clip")
-                            val r = MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)
-                            onToast(if (r.isSuccess) "Saved to Movies/FrigView" else "Couldn't get that clip from Frigate")
-                        }
-                    }
-                }
-                item {
-                    UniFiFilterPill("Share", false) {
-                        val (s, e) = clipRange()
-                        scope.launch {
-                            onToast("Getting the clip ready")
-                            if (MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio).isFailure) onToast("Couldn't get that clip from Frigate")
-                        }
-                    }
-                }
-                item {
-                    UniFiFilterPill("✕", false) {
-                        exportStartMs = null
-                        exportEndMs = null
-                        showClipTools = false
-                    }
+    fun toggleTalk() {
+        if (talking) {
+            talkSession.stop()
+            talking = false
+        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            talking = true
+            talkSession.start(scope, site, activeCamInfo, onToast) { talking = false }
+        } else {
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Always-visible Clip In / Out / Save / Share bar: mark any continuous or motion footage!
+    val clipInOutRow: @Composable () -> Unit = {
+        val hasSelection = exportStartMs != null || exportEndMs != null
+        val markedDurSec = if (exportStartMs != null && exportEndMs != null) {
+            val (s, e) = clipRange()
+            (e - s).coerceAtLeast(2L)
+        } else null
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    exportStartMs = currentEpochMs
+                    onToast("Clip In set at ${formatPreciseTime(currentEpochMs, false)}")
+                },
+                color = if (exportStartMs != null) LiveGreen.copy(alpha = 0.18f) else CardDark,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, if (exportStartMs != null) LiveGreen else UniFiHairline),
+                modifier = Modifier.weight(1f).height(36.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                    Text(
+                        text = exportStartMs?.let { "In ${formatPreciseTime(it, false)}" } ?: "Set In",
+                        color = if (exportStartMs != null) LiveGreen else TextBright,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
+            Surface(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    exportEndMs = currentEpochMs
+                    onToast("Clip Out set at ${formatPreciseTime(currentEpochMs, false)}")
+                },
+                color = if (exportEndMs != null) WarnAmber.copy(alpha = 0.18f) else CardDark,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, if (exportEndMs != null) WarnAmber else UniFiHairline),
+                modifier = Modifier.weight(1f).height(36.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                    Text(
+                        text = exportEndMs?.let { "Out ${formatPreciseTime(it, false)}" } ?: "Set Out",
+                        color = if (exportEndMs != null) WarnAmber else TextBright,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Surface(
+                onClick = {
+                    val (s, e) = clipRange()
+                    scope.launch {
+                        onToast("Saving ${e - s}s clip")
+                        val r = MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)
+                        onToast(if (r.isSuccess) "Saved to Movies/FrigView" else "Couldn't get that clip from Frigate")
+                    }
+                },
+                color = AccentCyan,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.height(36.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = "Save clip", tint = PrimaryFg, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = if (markedDurSec != null) "Save ${markedDurSec}s" else "Save",
+                        color = PrimaryFg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            ShIconButton(Icons.Default.Share, "Share clip", {
+                val (s, e) = clipRange()
+                scope.launch {
+                    onToast("Getting the clip ready")
+                    if (MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio).isFailure) onToast("Couldn't get that clip from Frigate")
+                }
+            })
+            if (hasSelection) {
+                ShIconButton(Icons.Default.Close, "Clear In/Out", {
+                    exportStartMs = null
+                    exportEndMs = null
+                }, tint = TextMuted)
+            }
         }
+    }
 
-        // Row 1: Core Playback & Scrub
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+    val bottomDeck: @Composable ColumnScope.() -> Unit = {
+        // Row 1: Always-visible Clip In / Out / Save / Share controls
+        clipInOutRow()
+
+        // Row 2: Core Playback & Quick Actions (no cluttered skip-seconds buttons)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             ShIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onClose)
-            UniFiCtrlBtn("-1m", Modifier.weight(0.9f)) { step(-60_000L) }
-            UniFiCtrlBtn("-10s", Modifier.weight(0.9f)) { step(-10_000L) }
             ShButton(
                 if (isPlaying && !inGap) "Pause" else "Play",
                 { setAllPlaying(!isPlaying || inGap) },
-                Modifier.weight(1.35f),
+                Modifier.weight(1f),
                 ShVariant.Primary,
                 if (isPlaying && !inGap) Icons.Default.Pause else Icons.Default.PlayArrow,
             )
-            UniFiCtrlBtn("+10s", Modifier.weight(0.9f)) { step(10_000L) }
-            UniFiCtrlBtn("+1m", Modifier.weight(0.9f)) { step(60_000L) }
-            UniFiCtrlBtn(if (speed < 1f) "${speed}x" else "${speed.toInt()}x", Modifier.weight(0.85f)) {
+            UniFiCtrlBtn(if (speed < 1f) "${speed}x" else "${speed.toInt()}x", Modifier.width(52.dp)) {
                 setAllSpeed(when (speed) { 0.25f -> 0.5f; 0.5f -> 1f; 1f -> 2f; 2f -> 4f; else -> 0.25f })
             }
+            ShIconButton(
+                if (vodMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                if (vodMuted) "Turn sound on" else "Turn sound off",
+                { vodMuted = !vodMuted },
+                tint = if (vodMuted) TextMuted else TextBright,
+            )
+            ShIconButton(
+                if (talking) Icons.Default.MicOff else Icons.Default.MicNone,
+                if (talking) "Stop talking" else "Talk",
+                { toggleTalk() },
+                tint = if (talking) AlarmRed else TextBright,
+            )
         }
 
-        // Row 2: Compact Tools Strip (Trim/Save, Talk, Split/Live, Zoom, Sound, 4-Cam, Expand, Full, PiP)
+        // Row 3: Compact View & Export Tools Strip
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            item { UniFiFilterPill("Day 24h", zoomIndex == 0) { zoomIndex = if (zoomIndex == 0) DEFAULT_SCRUB_ZOOM_INDEX else 0 } }
             item {
-                UniFiFilterPill(if (clipBarVisible) "Clip ▾" else "Clip", clipBarVisible) {
-                    if (clipBarVisible && exportStartMs == null && exportEndMs == null) showClipTools = false
-                    else showClipTools = !showClipTools
+                UniFiFilterPill("Rec max", videoFocus == ScrubVideoFocus.RECORDED && !multiCamSync) {
+                    videoFocus = toggleScrubVideoFocus(videoFocus, ScrubVideoFocus.RECORDED)
+                    multiCamSync = false
+                    if (videoFocus == ScrubVideoFocus.RECORDED) activeSubTab = ScrubSubTab.TIMELINE
                 }
             }
             item {
-                UniFiFilterPill(
-                    text = if (talking) "Stop talk" else "Talk",
-                    selected = talking,
-                    badgeRed = talking,
-                ) {
+                UniFiFilterPill("Live max", videoFocus == ScrubVideoFocus.LIVE && !multiCamSync) {
+                    videoFocus = toggleScrubVideoFocus(videoFocus, ScrubVideoFocus.LIVE)
+                    multiCamSync = false
+                }
+            }
+            item {
+                UniFiFilterPill("4-Cam", multiCamSync) {
+                    multiCamSync = !multiCamSync
+                    if (multiCamSync) videoFocus = ScrubVideoFocus.SPLIT
+                }
+            }
+            item { UniFiFilterPill(if (exportIncludeAudio) "Clip audio ON" else "Clip silent", false) { exportIncludeAudio = !exportIncludeAudio } }
+            item { UniFiFilterPill("Full", false) { onOpenFullScreen(target.camera) } }
+            item { UniFiFilterPill("PiP", false) { onEnterPip() } }
+        }
+    }
+
+    // What stays under a maximized recorded video: always-visible In/Out/Save/Share + clean playback row.
+    val smallDeck: @Composable () -> Unit = {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(PanelDark)
+                .border(BorderStroke(1.dp, UniFiHairline))
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            clipInOutRow()
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                ShIconButton(Icons.Default.FullscreenExit, "Back to split", { videoFocus = ScrubVideoFocus.SPLIT })
+                ShButton(
+                    if (isPlaying && !inGap) "Pause" else "Play",
+                    { setAllPlaying(!isPlaying || inGap) },
+                    Modifier.weight(1f),
+                    ShVariant.Primary,
+                    if (isPlaying && !inGap) Icons.Default.Pause else Icons.Default.PlayArrow,
+                )
+                UniFiCtrlBtn(if (speed < 1f) "${speed}x" else "${speed.toInt()}x", Modifier.width(50.dp)) {
+                    setAllSpeed(when (speed) { 0.25f -> 0.5f; 0.5f -> 1f; 1f -> 2f; 2f -> 4f; else -> 0.25f })
+                }
+                ShIconButton(
+                    if (vodMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                    if (vodMuted) "Turn sound on" else "Turn sound off",
+                    { vodMuted = !vodMuted },
+                    tint = if (vodMuted) TextMuted else TextBright,
+                )
+                UniFiFilterPill("Day 24h", zoomIndex == 0) { zoomIndex = if (zoomIndex == 0) DEFAULT_SCRUB_ZOOM_INDEX else 0 }
+                UniFiFilterPill("Live", false) { videoFocus = ScrubVideoFocus.LIVE }
+            }
+        }
+    }
+
+    // What stays under a maximized live video inside Scrub: quick return to Split, swap to Recorded, Talk, or Full/PTZ.
+    val liveMaxDeck: @Composable () -> Unit = {
+        Row(
+            Modifier.fillMaxWidth().background(PanelDark).border(BorderStroke(1.dp, UniFiHairline)).padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ShIconButton(Icons.Default.FullscreenExit, "Back to split", { videoFocus = ScrubVideoFocus.SPLIT })
+            ShButton("Split", { videoFocus = ScrubVideoFocus.SPLIT }, Modifier.weight(1f))
+            ShButton("Recorded", {
+                videoFocus = ScrubVideoFocus.RECORDED
+                activeSubTab = ScrubSubTab.TIMELINE
+            }, Modifier.weight(1f))
+            ShButton(
+                if (talking) "Stop" else "Talk",
+                {
                     if (talking) {
                         talkSession.stop()
                         talking = false
@@ -804,81 +1053,88 @@ fun SplitScrubOverlay(
                         talking = true
                         talkSession.start(scope, site, activeCamInfo, onToast) { talking = false }
                     } else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
-            item {
-                UniFiFilterPill(if (splitMode && !multiCamSync) "Split" else "Clip only", splitMode && !multiCamSync) {
-                    splitMode = !splitMode
-                    multiCamSync = false
-                }
-            }
-            item { UniFiFilterPill("Zoom $zoomLabel", false) { zoomIndex = (zoomIndex + 1) % VERTICAL_ZOOM_SPANS_MS.size } }
-            item { UniFiFilterPill(if (vodMuted) "Muted" else "Sound", !vodMuted) { vodMuted = !vodMuted } }
-            item { UniFiFilterPill("4-Cam", multiCamSync) { multiCamSync = !multiCamSync } }
-            item { UniFiFilterPill(if (maximized) "Smaller" else "Bigger", maximized) { maximized = !maximized; activeSubTab = ScrubSubTab.TIMELINE } }
-            item { UniFiFilterPill("Full", false) { onOpenFullScreen(target.camera) } }
-            item { UniFiFilterPill("PiP", false) { onEnterPip() } }
-        }
-    }
-
-    // What stays under a maximized picture: a strip of timeline and the main buttons.
-    val smallDeck: @Composable () -> Unit = {
-        Row(Modifier.fillMaxWidth().background(PanelDark).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            ShIconButton(Icons.Default.FullscreenExit, "Make smaller", { maximized = false })
-            UniFiCtrlBtn("-1m", Modifier.weight(1f)) { step(-60_000L) }
-            UniFiCtrlBtn("-10s", Modifier.weight(1f)) { step(-10_000L) }
-            UniFiCtrlBtn(if (isPlaying && !inGap) "Pause" else "Play", Modifier.weight(1.3f)) { setAllPlaying(!isPlaying || inGap) }
-            UniFiCtrlBtn("+10s", Modifier.weight(1f)) { step(10_000L) }
-            UniFiCtrlBtn("+1m", Modifier.weight(1f)) { step(60_000L) }
+                },
+                Modifier.weight(1f),
+                variant = if (talking) ShVariant.Destructive else ShVariant.Outline,
+            )
+            ShButton("PTZ", { onOpenFullScreen(target.camera) }, variant = ShVariant.Primary)
         }
     }
 
     if (isLandscape) {
-        Row(
-            modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
-        ) {
-            Box(Modifier.weight(if (maximized) 2.4f else 1.1f).fillMaxHeight().background(Color.Black), content = videoPane)
+        if (videoFocus == ScrubVideoFocus.LIVE && !multiCamSync) {
             Column(
-                modifier = Modifier.weight(0.9f).fillMaxHeight().background(PanelDark),
+                modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
             ) {
-                if (!maximized) tabs()
-                Box(Modifier.fillMaxWidth().weight(1f), content = middleContent)
-                if (!maximized) Column(
-                    modifier = Modifier.fillMaxWidth().background(PanelDark).border(BorderStroke(1.dp, UniFiHairline)).padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    content = bottomDeck,
-                ) else smallDeck()
+                Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black), content = videoPane)
+                liveMaxDeck()
+            }
+        } else {
+            val recMax = videoFocus == ScrubVideoFocus.RECORDED && !multiCamSync
+            Row(
+                modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
+            ) {
+                Box(Modifier.weight(if (recMax) 2.4f else 1.1f).fillMaxHeight().background(Color.Black), content = videoPane)
+                Column(
+                    modifier = Modifier.weight(0.9f).fillMaxHeight().background(PanelDark),
+                ) {
+                    if (!recMax) tabs()
+                    Box(Modifier.fillMaxWidth().weight(1f), content = middleContent)
+                    if (!recMax) Column(
+                        modifier = Modifier.fillMaxWidth().background(PanelDark).border(BorderStroke(1.dp, UniFiHairline)).padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        content = bottomDeck,
+                    ) else smallDeck()
+                }
             }
         }
     } else {
         Column(
             modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
         ) {
-            // Top Video Player — compact so the vertical scrub timeline gets massive room!
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (maximized) Modifier.weight(1f) else Modifier.height(196.dp))
-                    .background(Color.Black),
-                content = videoPane,
-            )
-            if (!maximized) tabs() else Spacer(Modifier.height(4.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (maximized) Modifier.height(160.dp) else Modifier.weight(1f)),
-                content = middleContent,
-            )
-            // Bottom-Docked shadcn Thumb Control Deck (2 clean rows + on-demand Clip Trim bar)
-            if (maximized) smallDeck() else Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(PanelDark)
-                    .border(BorderStroke(1.dp, UniFiHairline))
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                content = bottomDeck,
-            )
+            when {
+                videoFocus == ScrubVideoFocus.LIVE && !multiCamSync -> {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f).background(Color.Black),
+                        content = videoPane,
+                    )
+                    liveMaxDeck()
+                }
+                videoFocus == ScrubVideoFocus.RECORDED && !multiCamSync -> {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f).background(Color.Black),
+                        content = videoPane,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier.fillMaxWidth().height(200.dp),
+                        content = middleContent,
+                    )
+                    smallDeck()
+                }
+                else -> {
+                    // Top Video Player — compact split so the vertical scrub timeline gets massive room!
+                    Box(
+                        modifier = Modifier.fillMaxWidth().height(196.dp).background(Color.Black),
+                        content = videoPane,
+                    )
+                    tabs()
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        content = middleContent,
+                    )
+                    // Bottom-Docked shadcn Thumb Control Deck (2 clean rows + on-demand Clip Trim bar)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(PanelDark)
+                            .border(BorderStroke(1.dp, UniFiHairline))
+                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        content = bottomDeck,
+                    )
+                }
+            }
         }
     }
 

@@ -3,47 +3,46 @@
 A blazing-fast, battery-conscious native Android app (Kotlin + Jetpack Compose + AndroidX Media3 hardware `MediaCodec`) built as a zero-WebView alternative to the Frigate web UI — designed for **instant camera loading**, **strict multi-site profile isolation**, **reverse proxies / Pangolin / Cloudflare / mTLS**, **Home Assistant Cloud (Nabu Casa)**, and **effortless one-handed scrubbing**.
 
 <p align="center">
-  <img src="docs/media/demo.gif" alt="FrigView v2.3.0 Animated Demo" width="320" />
+  <img src="docs/media/demo.gif" alt="FrigView v2.3.6 Animated Demo" width="320" />
 </p>
 
-## Screenshots (v2.3.0 — shadcn Dark Neutral + Geist + Smart Eco & Spacious Scrub)
+## Screenshots (v2.3.6 — Zero-Scroll Home Console, Full-Day Scrub & Smart Eco)
 
-| Live Wall (Compact Swipe Alert + Eco Mode) | Spacious Vertical Scrub + Camera Switcher | Swipe-to-Dismiss Alerts + Undo |
+| Live Wall (Compact Alert, Show/Hide & Eco) | Full-Day Vertical Scrub + Always-On In/Out | Review with Camera & Area Filters + Swipe Undo |
 | :---: | :---: | :---: |
 | ![Live Wall](docs/media/live-wall.png) | ![Vertical Scrub + Live Split](docs/media/split-scrub.png) | ![Alerts Inbox](docs/media/alerts-inbox.png) |
 
-| LPR License Plate Recognition | Home Assistant Cloud + Two-Way Intercom | Full-Screen Live + 5x Zoom + PTZ |
+| LPR License Plate Recognition | Zero-Scroll Home Console (Drag/Resize + Doors) | Unobstructed Full-Screen Live + PTZ |
 | :---: | :---: | :---: |
-| ![LPR Plates](docs/media/lpr-plates.png) | ![Intercom + HA Cloud](docs/media/security-ha.png) | ![Full-Screen PTZ](docs/media/fullscreen-ptz.png) |
+| ![LPR Plates](docs/media/lpr-plates.png) | ![Home Security Console](docs/media/security-ha.png) | ![Full-Screen PTZ](docs/media/fullscreen-ptz.png) |
 
 ## Highlights
 
-- **10× Battery & Runtime Performance Architecture (`v2.3.0`)**:
-  - **Visible-Only Live Decoder Pool + Instant Snapshot Hydration**: Displays `/api/<cam>/latest.jpg` in `<80ms` while the stream negotiates—zero black tiles or spinner walls. Only allocates hardware decoders for visible cameras (+ a tiny 2-slot LRU warm cache for Scrub/Fullscreen handoff) and releases within 3 seconds of backgrounding.
-  - **1-Tap Smart Eco Mode (`Eco` / `Live`)**: Runs idle camera tiles as ultra-low-power 3.5s snapshots (zero hardware video decoders, ~10× less battery & mobile data) and **automatically promotes any camera to full live video the instant motion is detected**.
-  - **Push-Driven WebSocket Alert Monitor**: Keeps one lightweight Frigate `/ws` socket per monitored site for sub-second alert delivery with **12× fewer idle HTTP radio wakeups** than polling, plus bounded exponential backoff (`10s → 60s`) when offline.
-  - **Shared OkHttp Core + Parallel Home Assistant + Coil Disk/RAM Cache**: Shares a single `ConnectionPool` & `Dispatcher` across all sites (zero REST keepalive pings, 45s WS pings), caches LAN ↔ Proxy resolution with a 5-minute TTL, fetches all Home Assistant security entities in parallel (~5× faster), caches images in 20% RAM + 64 MB disk, and writes settings off the UI thread.
-  - **Instant `<1ms` Scrub Mute & 120fps Timeline Ruler**: Toggling playback audio mutates Media3 `DefaultTrackSelector` in-place with zero re-buffering, and a zero-allocation integer clock formatter keeps vertical timeline scrubbing locked at 120fps.
-- **Strict Multi-Site Profile Isolation**: Switch between unlimited Frigate servers (`Home`, `Work`, etc.) and keep **Alerts**, unread badge counts, **Clear all**, **Favorites**, **Known vehicles/people**, **Cameras**, and the **Home Screen Widget** cleanly separated per site.
-- **2-Way Synced Swipe-to-Dismiss Alerts + Undo**: Flick any alert card left or right in **Review** (or on the slim 1-line Live alert strip) to dismiss instantly with haptic feedback and a 4-second **Undo** bar. Swiping away an Android notification in the phone shade clears it in-app too—and dismissing it in-app clears the phone notification.
-- **Spacious UniFi-Style Vertical Scrub Timeline + Live Split + 1-Tap Camera Switcher**:
-  - Compact 2-row bottom control deck with an on-demand **Clip Trim** bar (`Start here`, `End here`, frame step `‹`/`›`, Audio ON/Silent, `Save`, `Share`) maximizes vertical scrubbing room.
-  - Tap the top-left camera badge (`Driveway ▾`) inside Scrub to jump to any other camera on the same site **at the exact same timestamp**.
-  - Includes pinch-to-zoom (`1h` down to `5s`), Date/Time jump picker, 4-camera synchronized playback, and `Timeline | Motion | People | Vehicles | Plates` mode tabs.
-- **Reverse Proxies, Custom Header Auth, mTLS & Home Assistant Cloud (Nabu Casa)**:
-  - **Custom HTTP Headers (Immich-style)** with 1-tap presets for **Pangolin** (`P-Access-Token-Id` / `P-Access-Token`), **Cloudflare Access** (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), and `X-Api-Key` — applied across REST calls, go2rtc MSE WebSockets, VOD HLS streams, MP4 exports, and thumbnails.
-  - **mTLS Client Certificates**: Import `.p12` / `.pfx` client certificates from Android storage with passphrase check and Subject CN / expiry inspection.
-  - **Auto LAN ↔ External Proxy Failover**: Supports subpath proxies (`https://host/frigate`), Reverse Proxy Basic Auth, strict CA or LAN self-signed TLS toggle, and automatic failover from LAN RTSP to external MSE WebSockets off-network.
-  - **Home Assistant Cloud (Nabu Casa)**: Add `https://<id>.ui.nabu.casa` (or external HA proxy + headers) alongside your local HA URL with automatic LAN ↔ Cloud failover and **Test HA / Cloud**.
-- **Two-Way Audio Talk (go2rtc / ONVIF / Reolink Native), PTZ, Biometric Lock & QR Backup**:
-  - Full-screen live view with 5× pinch-to-zoom, Picture-in-Picture (PiP), `HD Main / SUB` switch, Two-Way Audio Talk (including native Reolink Baichuan backchannel), per-camera Frigate privacy toggles (`Detect`/`Record`/`Snapshots`), hold-to-move PTZ + presets, trusted Wi-Fi auto-mute, biometric app lock, and secret-safe QR/JSON config backup.
+- **Zero-Scroll Home Security Console (`v2.3.6`)**:
+  - One-screen dashboard designed for when you're home — pick your outdoor (or any) cameras, **drag and drop to reorder** them, and **expand or shrink individual cameras** (`S / M / L / XL` full-width) while everything stays fit on a single non-scrolling screen.
+  - Dedicated **Two-Way Audio (`Talk`)**, **Look back**, **PTZ/Full**, and optional per-camera **Light & Siren** controls right underneath each camera.
+  - Fixed bottom 4-key dock for **Front Door**, **Entrance Door**, **All Cameras Siren**, and **All Floodlights** (configurable right on the screen; supports `lock.*`, `button.*`, `switch.*`, `cover.*`, and `script.*` Home Assistant entities).
+- **Full-Day (24h) Scrubbing, Always-On Clip In/Out & Double-Tap Maximize**:
+  - Tap any camera on the Live wall to open unobstructed **Full-Screen Live** first (PTZ controls sit cleanly below the video, never covering it), then tap **Look back** to enter Scrub.
+  - **Double-tap either the Recorded or Live video** inside Scrub to maximize just that feed (double-tap again or press Back to return to Split).
+  - Zoom the vertical timeline anywhere from **a whole 24-hour day down to 5 seconds**, **tap or drag anywhere** across continuous or motion recordings (high-contrast blue continuous recording spine), and mark **`Set In` / `Set Out` / `Save` / `Share`** anywhere on any footage — always visible at the bottom.
+  - Tap the camera badge (`Driveway ▾`) inside Scrub to jump to any other camera on the same site at the exact same timestamp.
+- **Review Tab with Camera & Area Filters + 2-Way Swipe-to-Dismiss + Show/Hide Cameras**:
+  - Filter both **Alerts** and **Everything** by **Camera** or **Area** (Outdoor, Frigate groups, and Frigate zones), swipe alerts left/right to dismiss with a 4-second **Undo** bar (synced two-way with Android notifications), and hide/show individual cameras on the main Live wall per site.
+- **10× Battery & Runtime Performance Architecture**:
+  - **Visible-Only Live Decoder Pool + Instant Snapshot Hydration**: Shows `/api/<cam>/latest.jpg` in `<80ms` while streams connect, decodes only visible cameras (+ 2-slot LRU warm cache), and releases decoders within 3s of backgrounding.
+  - **1-Tap Smart Eco Mode (`Eco` / `Live`)**: Runs idle tiles as low-power snapshots (~10× less battery & mobile data) and **automatically promotes any camera to live video the instant motion is detected**.
+  - **Push-Driven WebSocket Alerts + Shared OkHttp Core + Parallel Home Assistant**: Persistent Frigate `/ws` alerts (12× fewer idle HTTP radio wakeups), 5-minute TTL LAN ↔ Proxy cache, parallel HA entity sync, Coil 20% RAM + 64 MB disk cache, `<1ms` in-place Scrub mute, and 120fps integer timeline ruler.
+- **Easy Bare-Hostname Setup, Reverse Proxies, mTLS & Home Assistant Cloud**:
+  - Just type `frigate.home` or `homeassistant.local` (no need to type `https://` or port numbers on a phone keyboard — FrigView auto-probes common protocols/ports in parallel, or skips guessing if you enter a full URL).
+  - Custom HTTP headers (**Pangolin**, **Cloudflare Access**, `X-Api-Key`), `.p12`/`.pfx` **mTLS client certificates**, Reverse Proxy Basic Auth, subpath proxies, strict per-site profile isolation, **Home Assistant Cloud (Nabu Casa)** failover, two-way talk (go2rtc / ONVIF / native Reolink), biometric lock, and QR config backup.
 
 ## Quick Start
 
 1. Download the latest APK from [Releases](https://github.com/JakeTheRabbit/frigview/releases) and install on Android 9+ (`minSdk 28`).
-2. Open **FrigView** → **Settings** and enter your **Address at home** (e.g. `http://192.168.1.50:5000`) and optional **RTSP** address (`rtsp://192.168.1.50:8554`).
-3. *(Optional)* Expand **Away from home** to add an external reverse proxy URL, **Pangolin / Cloudflare / custom headers**, Basic Auth, or a `.p12`/`.pfx` **mTLS client certificate**.
-4. *(Optional)* Expand **Home Assistant** to add your local HA URL and/or **Home Assistant Cloud (Nabu Casa)** URL, Long-Lived Access Token, and lock/floodlight/siren/TTS entities.
+2. Open **FrigView** → **Settings** and enter your Frigate hostname or URL (e.g. `frigate.home` or `http://192.168.1.50:5000`).
+3. *(Optional)* Expand **Away from home** to add an external proxy URL, **Pangolin / Cloudflare / custom headers**, Basic Auth, or a `.p12`/`.pfx` **mTLS client certificate**.
+4. *(Optional)* Expand **Home Assistant** to add your local HA hostname/URL and/or **Home Assistant Cloud (Nabu Casa)** address, Long-Lived Access Token, and door/light/siren entities.
 
 ## Building & Testing from Source
 
@@ -51,6 +50,6 @@ Requires JDK 17+ and Android SDK (API 35):
 
 ```bash
 # Set sdk.dir in local.properties, then:
-gradle testDebugUnitTest   # Runs 46 JVM unit, network & performance tests
+gradle testDebugUnitTest   # Runs 60 JVM unit, network & performance tests
 gradle assembleRelease     # Outputs app/build/outputs/apk/release/app-release.apk
 ```

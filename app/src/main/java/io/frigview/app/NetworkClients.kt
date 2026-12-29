@@ -478,6 +478,7 @@ object FrigateApi {
             }
             val hasPtz = obj["onvif"]?.jsonObject?.get("host")?.jsonPrimitive?.contentOrNull?.isNotBlank() == true ||
                 camId.contains("ptz", ignoreCase = true)
+            val zones = (obj["zones"] as? JsonObject)?.keys?.sorted() ?: emptyList()
             list.add(
                 CameraInfo(
                     id = camId,
@@ -486,6 +487,7 @@ object FrigateApi {
                     mainStream = main,
                     isOutdoor = outdoorSet.contains(camId),
                     groups = camGroups[camId] ?: emptyList(),
+                    zones = zones,
                     hasPtz = hasPtz,
                     features = features,
                     address = cameraAddress(main, sources),
@@ -929,18 +931,31 @@ object HomeAssistantApi {
             val floodDef = async { if (site.floodlightsEntity.isNotBlank()) getBoolean(site, site.floodlightsEntity) else null }
             val indoorDef = async { if (site.indoorLightsEntity.isNotBlank()) getBoolean(site, site.indoorLightsEntity) else null }
             val lockDef = async { if (site.lockEntity.isNotBlank()) lockStateOf(getState(site, site.lockEntity)) else null }
+            val secondLockDef = async { if (site.secondLockEntity.isNotBlank()) lockStateOf(getState(site, site.secondLockEntity)) else null }
             val panelDef = async { if (site.alarmPanelEntity.isNotBlank()) getState(site, site.alarmPanelEntity) else null }
+            val camLightDefs = site.cameraLightEntities.filterValues { it.isNotBlank() }.mapValues { (_, ent) ->
+                async { getBoolean(site, ent) }
+            }
+            val camSirenDefs = site.cameraSirenEntities.filterValues { it.isNotBlank() }.mapValues { (_, ent) ->
+                async { getBoolean(site, ent) }
+            }
             val alarms = alarmsDef.await()
             val flood = floodDef.await()
             val indoor = indoorDef.await()
             val lock = lockDef.await()
+            val secondLock = secondLockDef.await()
             val panel = panelDef.await()
+            val camLights = camLightDefs.mapNotNull { (camId, d) -> d.await()?.let { camId to it } }.toMap()
+            val camSirens = camSirenDefs.mapNotNull { (camId, d) -> d.await()?.let { camId to it } }.toMap()
             previous.copy(
-                connected = alarms != null || flood != null || indoor != null || lock != null || panel != null,
+                connected = alarms != null || flood != null || indoor != null || lock != null || secondLock != null || panel != null || camLights.isNotEmpty() || camSirens.isNotEmpty(),
                 alarmsOn = alarms ?: previous.alarmsOn,
                 floodlightsOn = flood ?: previous.floodlightsOn,
                 indoorLightsOn = indoor ?: previous.indoorLightsOn,
                 lockLocked = lock,
+                secondLockLocked = secondLock,
+                cameraLightsOn = previous.cameraLightsOn + camLights,
+                cameraSirensOn = previous.cameraSirensOn + camSirens,
                 alarmPanelState = panel ?: previous.alarmPanelState,
             )
         }
@@ -1063,13 +1078,13 @@ object HomeAssistantApi {
         )
     }
 
-    suspend fun setLock(site: SiteConfig, entityId: String, lock: Boolean): Result<Unit> =
-        callService(
-            site,
-            "lock",
-            if (lock) "lock" else "unlock",
-            buildJsonObject { put("entity_id", entityId.trim()) },
-        )
+    suspend fun setLock(site: SiteConfig, entityId: String, lock: Boolean): Result<Unit> {
+        val trimmed = entityId.trim()
+        if (trimmed.isBlank()) return Result.failure(IllegalStateException("Door entity not set"))
+        val (domain, service) = doorServiceFor(trimmed, lock)
+        val payload = if (domain == "script") buildJsonObject { } else buildJsonObject { put("entity_id", trimmed) }
+        return callService(site, domain, service, payload)
+    }
 
     suspend fun speakCameraTts(site: SiteConfig, scriptEntity: String, message: String): Result<Unit> {
         val scriptName = scriptEntity.trim().removePrefix("script.")

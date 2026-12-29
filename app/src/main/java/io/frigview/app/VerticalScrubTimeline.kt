@@ -42,14 +42,7 @@ import kotlin.math.roundToInt
  * Zoom levels for the UniFi Protect-style Vertical Timeline.
  * Span = total milliseconds visible across the vertical height of the timeline viewport.
  */
-val VERTICAL_ZOOM_SPANS_MS = listOf(
-    3_600_000L to "1h",
-    1_200_000L to "20m",
-    300_000L to "5m",
-    60_000L to "1m",
-    15_000L to "15s",
-    5_000L to "5s",
-)
+val VERTICAL_ZOOM_SPANS_MS = SCRUB_ZOOM_LEVELS.map { it.spanMs to it.label }
 
 /**
  * Authentic UniFi Protect-style Vertical Scrolling Timeline (styled in shadcn Dark Zinc):
@@ -75,7 +68,8 @@ fun VerticalScrubTimeline(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val viewSpanMs = VERTICAL_ZOOM_SPANS_MS[zoomIndex.coerceIn(0, VERTICAL_ZOOM_SPANS_MS.lastIndex)].first
+    val zoomLevel = scrubZoomLevel(zoomIndex)
+    val viewSpanMs = zoomLevel.spanMs
     val showMillis = viewSpanMs <= 15_000L
     val playheadFrac = 0.26f
 
@@ -90,6 +84,7 @@ fun VerticalScrubTimeline(
     // Top of viewport is slightly newer than playhead; bottom is older (past) footage!
     val topEpochMs = currentEpochMs + (viewSpanMs * playheadFrac).toLong()
     val bottomEpochMs = topEpochMs - viewSpanMs
+    val latestTopEpochMs by rememberUpdatedState(topEpochMs)
 
     // Filter events within viewport (with small padding) and de-overlap thumbnail Y slots cleanly
     val visibleEvents = remember(events, topEpochMs, bottomEpochMs, heightPx) {
@@ -124,6 +119,7 @@ fun VerticalScrubTimeline(
         }
     }
     val tzOffsetMs = remember(currentEpochMs / 3_600_000L) { TimeZone.getDefault().getOffset(currentEpochMs) }
+    var lastPinchStepWallMs by remember { mutableLongStateOf(0L) }
 
     Box(
         modifier = modifier
@@ -139,17 +135,25 @@ fun VerticalScrubTimeline(
                     var lastEpochMs = baseEpochMs
                     var moved = false
                     var pinched = false
+                    var upConsumed = down.isConsumed
 
                     while (true) {
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) break
+                        if (pressed.isEmpty()) {
+                            if (event.changes.any { it.isConsumed }) upConsumed = true
+                            break
+                        }
 
                         if (pressed.size >= 2) {
                             val zoom = event.calculateZoom()
-                            if (abs(zoom - 1f) > 0.04f) {
+                            val nowWall = System.currentTimeMillis()
+                            if (abs(zoom - 1f) > 0.06f) {
                                 pinched = true
-                                latestOnPinch(zoom)
+                                if (nowWall - lastPinchStepWallMs >= 160L) {
+                                    lastPinchStepWallMs = nowWall
+                                    latestOnPinch(zoom)
+                                }
                             }
                             pressed.forEach { it.consume() }
                             continue
@@ -158,7 +162,7 @@ fun VerticalScrubTimeline(
                         if (!pinched) {
                             val change = pressed.first()
                             val dy = change.position.y - startDragY
-                            if (abs(dy) > 4f) moved = true
+                            if (abs(dy) > 6f) moved = true
                             if (moved) {
                                 // Swipe UP (dy < 0) pulls older past footage UP under the playhead!
                                 // Swipe DOWN (dy > 0) moves forward toward LIVE!
@@ -175,6 +179,10 @@ fun VerticalScrubTimeline(
 
                     if (moved && !pinched) {
                         latestOnScrub(lastEpochMs, false)
+                    } else if (!moved && !pinched && !upConsumed) {
+                        // Tapping anywhere on the timeline (continuous or motion) jumps straight to that timestamp!
+                        val tappedMs = timelineYToEpochMs(startDragY, size.height, latestTopEpochMs, latestSpanMs)
+                        latestOnScrub(tappedMs, false)
                     }
                 }
             }
@@ -190,31 +198,32 @@ fun VerticalScrubTimeline(
             val iconCenterX = w * 0.50f
             val thumbLeftX = w * 0.62f
 
-            // Major & minor ruler steps scaled by zoom
-            val majorStepMs = when {
-                viewSpanMs <= 5_000L -> 1_000L
-                viewSpanMs <= 15_000L -> 2_000L
-                viewSpanMs <= 60_000L -> 10_000L
-                viewSpanMs <= 300_000L -> 60_000L
-                viewSpanMs <= 1_200_000L -> 180_000L
-                else -> 600_000L
-            }
-            val minorStepMs = majorStepMs / 5L
+            // Major & minor ruler steps aligned cleanly to local wall-clock hours/minutes
+            val majorStepMs = zoomLevel.majorTickMs
+            val minorStepMs = (majorStepMs / zoomLevel.minorDivisions.coerceAtLeast(1)).coerceAtLeast(200L)
 
-            // Draw minor tick marks on left edge
-            var tMinor = ((bottomEpochMs / minorStepMs) + 1) * minorStepMs
-            while (tMinor <= topEpochMs) {
-                val ty = yOf(tMinor)
+            val localBottom = bottomEpochMs + tzOffsetMs
+            val firstLocalMinor = (Math.floorDiv(localBottom, minorStepMs) + 1L) * minorStepMs
+            var tLocal = firstLocalMinor
+            val localTop = topEpochMs + tzOffsetMs
+            while (tLocal <= localTop) {
+                val tUtc = tLocal - tzOffsetMs
+                val ty = yOf(tUtc)
                 if (ty in 0f..h) {
-                    val isMajor = (tMinor % majorStepMs) == 0L
+                    val isMajor = Math.floorMod(tLocal, majorStepMs) == 0L
+                    val isMidnight = viewSpanMs >= 10_800_000L && Math.floorMod(tLocal, 86_400_000L) == 0L
                     drawLine(
-                        color = if (isMajor) Color(0xFF525252) else Color(0xFF262626),
+                        color = when {
+                            isMidnight -> AccentCyan.copy(alpha = 0.7f)
+                            isMajor -> Color(0xFF525252)
+                            else -> Color(0xFF262626)
+                        },
                         start = Offset(0f, ty),
-                        end = Offset(if (isMajor) 14.dp.toPx() else 7.dp.toPx(), ty),
+                        end = Offset(if (isMidnight) w else if (isMajor) 14.dp.toPx() else 7.dp.toPx(), ty),
                         strokeWidth = if (isMajor) 1.5f else 1f,
                     )
                     if (isMajor) {
-                        val label = formatRulerClock(tMinor, includeSeconds = viewSpanMs <= 60_000L, tzOffsetMs = tzOffsetMs)
+                        val label = formatRulerClock(tUtc, includeSeconds = viewSpanMs <= 60_000L, tzOffsetMs = tzOffsetMs)
                         drawContext.canvas.nativeCanvas.drawText(
                             label,
                             18.dp.toPx(),
@@ -223,11 +232,11 @@ fun VerticalScrubTimeline(
                         )
                     }
                 }
-                tMinor += minorStepMs
+                tLocal += minorStepMs
             }
 
             // Spine track background
-            val spineW = 6.dp.toPx()
+            val spineW = 8.dp.toPx()
             drawRoundRect(
                 color = CardDark,
                 topLeft = Offset(spineX - spineW / 2f, 0f),
@@ -235,7 +244,7 @@ fun VerticalScrubTimeline(
                 cornerRadius = CornerRadius(spineW / 2f, spineW / 2f),
             )
 
-            // Recorded segments along spine
+            // Continuous recorded segments along spine — high contrast blue so non-motion recordings are unmistakably visible
             for (seg in segments) {
                 val sMs = seg.startMs
                 val eMs = seg.endMs
@@ -244,14 +253,14 @@ fun VerticalScrubTimeline(
                 val yBot = yOf(sMs).coerceIn(0f, h)
                 if (yBot > yTop) {
                     drawRect(
-                        color = Color(0xFF404040),
+                        color = Color(0xFF3B82F6),
                         topLeft = Offset(spineX - spineW / 2f, yTop),
                         size = Size(spineW, (yBot - yTop).coerceAtLeast(2f)),
                     )
                 }
             }
 
-            // Selected [IN .. OUT] export range band on spine & canvas
+            // Selected [IN .. OUT] export range band and individual IN / OUT marker lines
             if (selectionStartMs != null && selectionEndMs != null) {
                 val lo = minOf(selectionStartMs, selectionEndMs)
                 val hi = maxOf(selectionStartMs, selectionEndMs)
@@ -259,13 +268,19 @@ fun VerticalScrubTimeline(
                     val yTop = yOf(hi).coerceIn(0f, h)
                     val yBot = yOf(lo).coerceIn(0f, h)
                     drawRect(
-                        color = AccentCyan.copy(alpha = 0.08f),
+                        color = AccentCyan.copy(alpha = 0.14f),
                         topLeft = Offset(0f, yTop),
                         size = Size(w, (yBot - yTop).coerceAtLeast(4f)),
                     )
-                    drawLine(WarnAmber, Offset(0f, yTop), Offset(w, yTop), strokeWidth = 2f)
-                    drawLine(LiveGreen, Offset(0f, yBot), Offset(w, yBot), strokeWidth = 2f)
                 }
+            }
+            if (selectionStartMs != null && selectionStartMs in bottomEpochMs..topEpochMs) {
+                val yIn = yOf(selectionStartMs)
+                drawLine(LiveGreen, Offset(0f, yIn), Offset(w, yIn), strokeWidth = 2.5.dp.toPx())
+            }
+            if (selectionEndMs != null && selectionEndMs in bottomEpochMs..topEpochMs) {
+                val yOut = yOf(selectionEndMs)
+                drawLine(WarnAmber, Offset(0f, yOut), Offset(w, yOut), strokeWidth = 2.5.dp.toPx())
             }
 
             // All event dots / duration pills on the spine

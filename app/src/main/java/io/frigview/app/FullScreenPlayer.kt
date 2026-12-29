@@ -51,6 +51,7 @@ fun ZoomableBox(
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
 
     Box(
         modifier = modifier
@@ -71,14 +72,14 @@ fun ZoomableBox(
                     }
                 }
             }
-            .pointerInput(onDoubleTap) {
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
                         if (scale > 1.05f) {
                             scale = 1f
                             offset = Offset.Zero
                         } else {
-                            onDoubleTap?.invoke()
+                            latestOnDoubleTap?.invoke()
                         }
                     }
                 )
@@ -253,9 +254,9 @@ fun FullScreenLiveOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     HoldButton(Icons.Default.KeyboardArrowUp, "Move up", "MOVE_UP", send)
-                    Row(horizontalArrangement = Arrangement.spacedBy(52.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(44.dp)) {
                         HoldButton(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Move left", "MOVE_LEFT", send)
                         HoldButton(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Move right", "MOVE_RIGHT", send)
                     }
@@ -350,6 +351,7 @@ fun FullScreenLiveOverlay(
                         mute = muted,
                         fillCrop = false,
                         reconnectEpoch = reconnectEpoch,
+                        snapshotCameraId = camera.id,
                     )
                 }
                 PictureTag(camera.label, Modifier.align(Alignment.TopStart).padding(12.dp), dot = LiveGreen)
@@ -366,33 +368,42 @@ fun FullScreenLiveOverlay(
             )
         }
     } else {
-        // Portrait One-Handed Bottom-Thumb Layout
-        Box(
+        // Portrait One-Handed Bottom-Thumb Layout: video sits strictly ABOVE controls so PTZ never overlaps the feed
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            ZoomableBox(modifier = Modifier.fillMaxSize()) {
-                LiveCameraPlayer(
-                    site = site,
-                    streamName = streamName,
-                    modifier = Modifier.fillMaxSize(),
-                    mute = muted,
-                    fillCrop = false,
-                    reconnectEpoch = reconnectEpoch,
-                    snapshotCameraId = camera.id,
-                )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(Color.Black)
+            ) {
+                ZoomableBox(modifier = Modifier.fillMaxSize()) {
+                    LiveCameraPlayer(
+                        site = site,
+                        streamName = streamName,
+                        modifier = Modifier.fillMaxSize(),
+                        mute = muted,
+                        fillCrop = false,
+                        reconnectEpoch = reconnectEpoch,
+                        snapshotCameraId = camera.id,
+                    )
+                }
+                PictureTag(camera.label, Modifier.align(Alignment.TopStart).padding(12.dp), dot = LiveGreen)
             }
-            PictureTag(camera.label, Modifier.align(Alignment.TopStart).padding(12.dp), dot = LiveGreen)
+            ShDivider()
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color(0xD90A0A0A))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .background(PanelDark)
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 content = controlsContent,
             )
         }
@@ -416,7 +427,7 @@ private fun HoldButton(icon: androidx.compose.ui.graphics.vector.ImageVector, la
     val latestSend by rememberUpdatedState(send)
     Box(
         modifier = Modifier
-            .size(48.dp)
+            .size(44.dp)
             .clip(CircleShape)
             .background(CardDark)
             .pointerInput(command) {

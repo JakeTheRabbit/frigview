@@ -297,6 +297,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SettingsRepository.update { it.copy(gridColumns = cols.coerceIn(1, 3)) }
     }
 
+    fun toggleCameraHidden(siteId: String, cameraId: String) {
+        val willHide = "$siteId:$cameraId" !in settings.value.hiddenCameras
+        SettingsRepository.update { s ->
+            s.copy(hiddenCameras = toggleHiddenCamera(s.hiddenCameras, siteId, cameraId))
+        }
+        showToast(if (willHide) "${friendlyCameraName(cameraId)} hidden from Live view" else "${friendlyCameraName(cameraId)} shown on Live view")
+    }
+
+    fun showAllCameras(siteId: String) {
+        SettingsRepository.update { s ->
+            s.copy(hiddenCameras = s.hiddenCameras.filterNot { it.startsWith("$siteId:") }.toSet())
+        }
+        showToast("Showing all cameras")
+    }
+
+    /** Persists Home console camera order & per-tile sizes silently without reconnecting sockets. */
+    fun saveHomeLayout(siteId: String, homeCameras: List<String>, homeCameraSizes: Map<String, String>) {
+        SettingsRepository.update { s ->
+            s.copy(
+                sites = s.sites.map {
+                    if (it.id == siteId) it.copy(homeCameras = homeCameras, homeCameraSizes = homeCameraSizes) else it
+                }
+            )
+        }
+    }
+
     fun toggleAutoBringToTop() {
         SettingsRepository.update { it.copy(autoBringActiveToTop = !it.autoBringActiveToTop) }
         showToast(if (settings.value.autoBringActiveToTop) "Busy cameras move to the top" else "Fixed camera order")
@@ -422,16 +448,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Always an explicit lock or unlock, never "the opposite of what we think it is". */
-    fun setLock(siteId: String, lock: Boolean) {
+    fun setLock(siteId: String, lock: Boolean, secondDoor: Boolean = false) {
         val cfg = SettingsRepository.siteConfig(siteId)
+        val entity = if (secondDoor) cfg.secondLockEntity else cfg.lockEntity
+        val label = (if (secondDoor) cfg.secondLockEntityLabel else cfg.lockEntityLabel).ifBlank { if (secondDoor) "Entrance door" else "Front door" }
+        if (entity.isBlank()) {
+            showToast("Set up $label in Home configure")
+            return
+        }
         updateHa(siteId) { it.copy(busy = true) }
         viewModelScope.launch {
-            val res = HomeAssistantApi.setLock(cfg, cfg.lockEntity, lock)
-            // The lock itself takes a moment. Show unknown until Home Assistant reports the result.
-            updateHa(siteId) { it.copy(busy = false, lockLocked = if (res.isSuccess) null else it.lockLocked) }
-            showToast(if (res.isSuccess) (if (lock) "Locking the door" else "Unlocking the door") else "The door didn't respond")
+            val res = HomeAssistantApi.setLock(cfg, entity, lock)
+            updateHa(siteId) {
+                if (secondDoor) it.copy(busy = false, secondLockLocked = if (res.isSuccess) null else it.secondLockLocked)
+                else it.copy(busy = false, lockLocked = if (res.isSuccess) null else it.lockLocked)
+            }
+            showToast(if (res.isSuccess) (if (lock) "Locking $label" else "Unlocking $label") else "$label didn't respond")
             delay(1500)
             pollHaForSite(siteId)
+        }
+    }
+
+    fun toggleCameraLight(siteId: String, cameraId: String) {
+        val cfg = SettingsRepository.siteConfig(siteId)
+        val entity = cfg.cameraLightEntities[cameraId].orEmpty()
+        if (entity.isBlank()) return
+        toggleHaSwitch(siteId, "${friendlyCameraName(cameraId)} light", { entity }) { s, on ->
+            s.copy(cameraLightsOn = s.cameraLightsOn + (cameraId to on))
+        }
+    }
+
+    fun toggleCameraSiren(siteId: String, cameraId: String) {
+        val cfg = SettingsRepository.siteConfig(siteId)
+        val entity = cfg.cameraSirenEntities[cameraId].orEmpty()
+        if (entity.isBlank()) return
+        toggleHaSwitch(siteId, "${friendlyCameraName(cameraId)} siren", { entity }) { s, on ->
+            s.copy(cameraSirensOn = s.cameraSirensOn + (cameraId to on))
         }
     }
 

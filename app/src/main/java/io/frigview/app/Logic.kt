@@ -657,3 +657,292 @@ fun filterAlertsForSite(alerts: List<PendingAlert>, siteId: String): List<Pendin
 /** Restores a recently swiped-away alert in chronological order (newest first) without duplicates. */
 fun restoreAlert(alerts: List<PendingAlert>, restored: PendingAlert): List<PendingAlert> =
     (alerts.filterNot { it.id == restored.id } + restored).sortedByDescending { it.timestampSec }
+
+/** Which video pane is currently focused inside the Scrub screen. */
+enum class ScrubVideoFocus { SPLIT, RECORDED, LIVE }
+
+/**
+ * Double-tapping either the Recorded or Live video in Scrub maximizes just that pane;
+ * double-tapping it again restores the side-by-side Split view.
+ */
+fun toggleScrubVideoFocus(current: ScrubVideoFocus, target: ScrubVideoFocus): ScrubVideoFocus =
+    if (current == target || target == ScrubVideoFocus.SPLIT) ScrubVideoFocus.SPLIT else target
+
+/** Timeline zoom preset with matching adaptive skip increments and ruler tick intervals. */
+data class ScrubZoomLevel(
+    val spanMs: Long,
+    val label: String,
+    val smallStepMs: Long,
+    val smallLabel: String,
+    val bigStepMs: Long,
+    val bigLabel: String,
+    val majorTickMs: Long,
+    val minorDivisions: Int,
+)
+
+/**
+ * Full timeline zoom scale from a whole 24-hour day down to 5-second precision,
+ * with skip buttons that automatically scale to the active zoom level.
+ */
+val SCRUB_ZOOM_LEVELS = listOf(
+    ScrubZoomLevel(86_400_000L, "24h", 1_800_000L, "30m", 7_200_000L, "2h", 10_800_000L, 3),
+    ScrubZoomLevel(43_200_000L, "12h", 900_000L, "15m", 3_600_000L, "1h", 7_200_000L, 4),
+    ScrubZoomLevel(21_600_000L, "6h", 300_000L, "5m", 1_800_000L, "30m", 3_600_000L, 4),
+    ScrubZoomLevel(10_800_000L, "3h", 300_000L, "5m", 900_000L, "15m", 1_800_000L, 6),
+    ScrubZoomLevel(3_600_000L, "1h", 60_000L, "1m", 600_000L, "10m", 600_000L, 5),
+    ScrubZoomLevel(1_200_000L, "20m", 30_000L, "30s", 300_000L, "5m", 180_000L, 6),
+    ScrubZoomLevel(300_000L, "5m", 10_000L, "10s", 60_000L, "1m", 60_000L, 6),
+    ScrubZoomLevel(60_000L, "1m", 5_000L, "5s", 15_000L, "15s", 10_000L, 5),
+    ScrubZoomLevel(15_000L, "15s", 1_000L, "1s", 5_000L, "5s", 2_000L, 4),
+    ScrubZoomLevel(5_000L, "5s", 500L, "0.5s", 2_000L, "2s", 1_000L, 5),
+)
+
+const val DEFAULT_SCRUB_ZOOM_INDEX = 4 // 1h default; zoom out up to 24h or in down to 5s
+
+fun scrubZoomLevel(index: Int): ScrubZoomLevel =
+    SCRUB_ZOOM_LEVELS[index.coerceIn(0, SCRUB_ZOOM_LEVELS.lastIndex)]
+
+// ---------------------------------------------------------------- Review camera & area filters
+
+enum class ReviewAreaKind { OUTDOOR, GROUP, ZONE }
+
+data class ReviewAreaOption(
+    val kind: ReviewAreaKind,
+    val key: String,
+    val label: String,
+)
+
+/** Collects selectable areas (Outdoor, Frigate camera groups, and Frigate camera zones) for the Review tab. */
+fun reviewAreaOptions(cameras: List<CameraInfo>): List<ReviewAreaOption> {
+    val out = mutableListOf<ReviewAreaOption>()
+    if (cameras.any { it.isOutdoor }) {
+        out.add(ReviewAreaOption(ReviewAreaKind.OUTDOOR, "Outdoor", "Outdoor"))
+    }
+    cameras.flatMap { it.groups }.distinct().sorted().forEach { group ->
+        if (!group.equals("Outdoor", ignoreCase = true)) {
+            out.add(ReviewAreaOption(ReviewAreaKind.GROUP, group, friendlyCameraName(group)))
+        }
+    }
+    val existingLabels = out.map { it.label.lowercase() }.toSet()
+    cameras.flatMap { it.zones }.distinct().sorted().forEach { zone ->
+        val label = friendlyCameraName(zone)
+        out.add(
+            ReviewAreaOption(
+                kind = ReviewAreaKind.ZONE,
+                key = zone,
+                label = if (label.lowercase() in existingLabels) "$label (zone)" else label,
+            )
+        )
+    }
+    return out
+}
+
+/** Camera IDs belonging to a selected Review area. */
+fun camerasInArea(cameras: List<CameraInfo>, area: ReviewAreaOption): List<String> = when (area.kind) {
+    ReviewAreaKind.OUTDOOR -> cameras.filter { it.isOutdoor }.map { it.id }
+    ReviewAreaKind.GROUP -> cameras.filter { area.key in it.groups }.map { it.id }
+    ReviewAreaKind.ZONE -> cameras.filter { area.key in it.zones }.map { it.id }
+}
+
+/** Filters pending alerts by optional camera and/or area selection. */
+fun filterAlertsByCameraAndArea(
+    alerts: List<PendingAlert>,
+    cameras: List<CameraInfo>,
+    cameraId: String?,
+    area: ReviewAreaOption?,
+): List<PendingAlert> {
+    val allowedByArea = area?.let { camerasInArea(cameras, it).toSet() }
+    return alerts.filter { alert ->
+        (cameraId == null || alert.camera == cameraId) &&
+            (allowedByArea == null || alert.camera in allowedByArea)
+    }
+}
+
+/**
+ * Resolves the `(cameras, zones)` query parameters for Frigate `/api/events`
+ * given an optional camera filter and/or area filter.
+ * Returns `null` if the selected camera and area are mutually exclusive (0 possible matches).
+ */
+fun resolveEventQueryFilters(
+    cameras: List<CameraInfo>,
+    cameraId: String?,
+    area: ReviewAreaOption?,
+): Pair<List<String>, List<String>>? {
+    if (area == null) return listOfNotNull(cameraId) to emptyList()
+    return when (area.kind) {
+        ReviewAreaKind.ZONE -> {
+            if (cameraId != null) {
+                val cam = cameras.firstOrNull { it.id == cameraId }
+                if (cam != null && cam.zones.isNotEmpty() && area.key !in cam.zones) return null
+            }
+            listOfNotNull(cameraId) to listOf(area.key)
+        }
+        ReviewAreaKind.OUTDOOR, ReviewAreaKind.GROUP -> {
+            val areaCams = camerasInArea(cameras, area)
+            if (areaCams.isEmpty()) return null
+            if (cameraId != null) {
+                if (cameraId !in areaCams) return null
+                listOf(cameraId) to emptyList()
+            } else {
+                areaCams to emptyList()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Main view camera visibility
+
+/** Returns only cameras not hidden by the user on the main live view for [siteId]. */
+fun filterVisibleCameras(
+    cameras: List<CameraInfo>,
+    siteId: String,
+    hiddenCameras: Set<String>,
+): List<CameraInfo> = cameras.filterNot { "$siteId:${it.id}" in hiddenCameras }
+
+/** Toggles whether a camera is hidden on the main live view. */
+fun toggleHiddenCamera(
+    hiddenCameras: Set<String>,
+    siteId: String,
+    cameraId: String,
+): Set<String> {
+    val key = "$siteId:$cameraId"
+    return if (key in hiddenCameras) hiddenCameras - key else hiddenCameras + key
+}
+
+// ---------------------------------------------------------------- Arbitrary timeline scrub & clip range
+
+/** Maps a vertical pixel position on the Scrub timeline to its exact epoch timestamp (newer at top). */
+fun timelineYToEpochMs(yPx: Float, heightPx: Int, topEpochMs: Long, viewSpanMs: Long): Long {
+    val h = heightPx.coerceAtLeast(1).toFloat()
+    val frac = (yPx / h).coerceIn(0f, 1f)
+    return topEpochMs - (frac * viewSpanMs.coerceAtLeast(1000L)).toLong()
+}
+
+/**
+ * Resolves the `(startSec, endSec)` clip export range from arbitrary user In/Out markers
+ * anywhere on the timeline (works identically on continuous footage and motion clips).
+ */
+fun computeClipRangeSec(
+    currentEpochMs: Long,
+    exportStartMs: Long?,
+    exportEndMs: Long?,
+): Pair<Long, Long> {
+    val curSec = (currentEpochMs / 1000L).coerceAtLeast(0L)
+    val inSec = exportStartMs?.div(1000L)?.coerceAtLeast(0L)
+    val outSec = exportEndMs?.div(1000L)?.coerceAtLeast(0L)
+    val (s, e) = when {
+        inSec != null && outSec != null -> minOf(inSec, outSec) to maxOf(inSec, outSec)
+        inSec != null -> if (curSec >= inSec + 2L) inSec to curSec else inSec to (inSec + 30L)
+        outSec != null -> if (curSec <= outSec - 2L) curSec to outSec else (outSec - 30L).coerceAtLeast(0L) to outSec
+        else -> (curSec - 15L).coerceAtLeast(0L) to (curSec + 15L)
+    }
+    return s to maxOf(e, s + 2L)
+}
+
+// ---------------------------------------------------------------- Zero-scroll Home console
+
+/** Selects cameras for the non-scrolling Home console (uses user's picks, defaulting to outdoor cameras). */
+fun selectHomeConsoleCameras(cameras: List<CameraInfo>, configuredIds: List<String>): List<CameraInfo> {
+    if (configuredIds.isNotEmpty()) {
+        val byId = cameras.associateBy { it.id }
+        val picked = configuredIds.mapNotNull { byId[it] }
+        if (picked.isNotEmpty()) return picked
+    }
+    return cameras.filter { it.isOutdoor }.ifEmpty { cameras.take(4) }
+}
+
+/** Picks an optimal column count so all Home console cameras fit on a single screen without scrolling. */
+fun homeConsoleGridCols(cameraCount: Int): Int = when {
+    cameraCount <= 2 -> 1
+    cameraCount <= 6 -> 2
+    else -> 3
+}
+
+/** Relative size presets for individual cameras on the zero-scroll Home console. */
+enum class HomeTileSize(
+    val label: String,
+    val colWeight: Float,
+    val rowWeight: Float,
+    val fullWidth: Boolean,
+) {
+    SMALL("S", 0.72f, 0.78f, false),
+    NORMAL("M", 1.0f, 1.0f, false),
+    BIG("L", 1.55f, 1.35f, false),
+    WIDE("XL", 1.0f, 1.50f, true);
+
+    companion object {
+        fun fromStored(name: String?): HomeTileSize =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: NORMAL
+    }
+}
+
+/** Steps a Home console camera size smaller (`delta = -1`) or bigger (`delta = +1`). */
+fun stepHomeTileSize(current: HomeTileSize, delta: Int): HomeTileSize {
+    val idx = (current.ordinal + delta).coerceIn(0, HomeTileSize.entries.lastIndex)
+    return HomeTileSize.entries[idx]
+}
+
+data class HomeConsoleRow(
+    val items: List<Pair<CameraInfo, HomeTileSize>>,
+    val rowWeight: Float,
+)
+
+/**
+ * Packs ordered Home console cameras and their individual sizes into weighted rows
+ * so every camera fits cleanly on one non-scrolling screen while respecting BIG / SMALL / WIDE sizing.
+ */
+fun packHomeConsoleRows(
+    cameras: List<CameraInfo>,
+    sizes: Map<String, String>,
+): List<HomeConsoleRow> {
+    if (cameras.isEmpty()) return emptyList()
+    val maxCols = homeConsoleGridCols(cameras.size)
+    val rows = mutableListOf<HomeConsoleRow>()
+    val current = mutableListOf<Pair<CameraInfo, HomeTileSize>>()
+
+    fun flush() {
+        if (current.isEmpty()) return
+        val avgWeight = current.map { it.second.rowWeight }.average().toFloat()
+        rows.add(HomeConsoleRow(current.toList(), avgWeight))
+        current.clear()
+    }
+
+    for (cam in cameras) {
+        val sz = HomeTileSize.fromStored(sizes[cam.id])
+        if (sz.fullWidth) {
+            flush()
+            rows.add(HomeConsoleRow(listOf(cam to sz), sz.rowWeight))
+        } else {
+            current.add(cam to sz)
+            if (current.size >= maxCols) flush()
+        }
+    }
+    flush()
+    return rows
+}
+
+/** Reorders [order] by moving [fromId] into the slot currently occupied by [toId]. */
+fun moveHomeCamera(order: List<String>, fromId: String, toId: String): List<String> {
+    if (fromId == toId) return order
+    val fromIdx = order.indexOf(fromId)
+    val toIdx = order.indexOf(toId)
+    if (fromIdx < 0 || toIdx < 0) return order
+    val next = order.toMutableList()
+    val item = next.removeAt(fromIdx)
+    next.add(toIdx, item)
+    return next
+}
+
+/** Resolves the Home Assistant `(domain, service)` to lock/unlock or trigger a configured door entity. */
+fun doorServiceFor(entityId: String, lock: Boolean): Pair<String, String> {
+    val trimmed = entityId.trim()
+    val domain = trimmed.substringBefore('.', "lock").lowercase()
+    return when (domain) {
+        "lock" -> "lock" to if (lock) "lock" else "unlock"
+        "button" -> "button" to "press"
+        "input_button" -> "input_button" to "press"
+        "cover" -> "cover" to if (lock) "close_cover" else "open_cover"
+        "script" -> "script" to trimmed.removePrefix("script.")
+        else -> domain to if (lock) "turn_off" else "turn_on"
+    }
+}

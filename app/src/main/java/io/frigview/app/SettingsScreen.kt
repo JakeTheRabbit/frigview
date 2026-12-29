@@ -49,6 +49,7 @@ fun SettingsScreen(
     onToggleAutoTop: () -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
     onMoveCameraOrder: (String, String, Int) -> Unit,
+    onToggleHideCamera: (String, String) -> Unit,
     onSetFeature: (String, String, String, Boolean) -> Unit,
     onImportConfig: (String) -> Unit,
     onUpdateNotif: ((NotificationPrefs) -> NotificationPrefs) -> Unit,
@@ -88,14 +89,28 @@ fun SettingsScreen(
         if (cams.isNotEmpty()) {
             item {
                 ShCard {
-                    ShCardTitle("Cameras at ${site.name}", "Order on the live screen, and what Frigate does with each one.")
+                    ShCardTitle("Cameras at ${site.name}", "Order, visibility on the live screen, and what Frigate does with each one.")
                     SettingSwitch("Busy cameras first", "Moves a camera to the top when something is moving.", settings.autoBringActiveToTop) { onToggleAutoTop() }
                     val order = settings.customCameraOrder[site.id].orEmpty().withIndex().associate { it.value to it.index }
                     cams.sortedBy { order[it.id] ?: 999 }.forEach { cam ->
+                        val isHidden = "${site.id}:${cam.id}" in settings.hiddenCameras
                         ShDivider()
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(cam.label, color = TextBright, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Text(
+                                    if (isHidden) "${cam.label} (hidden)" else cam.label,
+                                    color = if (isHidden) TextMuted else TextBright,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                ShIconButton(
+                                    if (isHidden) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    if (isHidden) "Show ${cam.label} on main view" else "Hide ${cam.label} from main view",
+                                    { onToggleHideCamera(site.id, cam.id) },
+                                    tint = if (isHidden) TextMuted else TextBright,
+                                    outlined = false,
+                                )
                                 ShIconButton(Icons.Outlined.KeyboardArrowUp, "Move ${cam.label} up", { onMoveCameraOrder(site.id, cam.id, -1) }, tint = TextMuted, outlined = false)
                                 ShIconButton(Icons.Outlined.KeyboardArrowDown, "Move ${cam.label} down", { onMoveCameraOrder(site.id, cam.id, 1) }, tint = TextMuted, outlined = false)
                             }
@@ -495,7 +510,8 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
                 ShButton("Add header", { draft = draft.copy(haCustomHeaders = draft.haCustomHeaders + CustomHeader("", "")) }, variant = ShVariant.Ghost)
             }
             haStatus?.let { StatusLine(it) }
-            ShField("Door lock", draft.lockEntity, { draft = draft.copy(lockEntity = it) }, placeholder = "lock.front_door")
+            ShField("Front door lock", draft.lockEntity, { draft = draft.copy(lockEntity = it) }, placeholder = "lock.front_door")
+            ShField("Entrance door lock", draft.secondLockEntity, { draft = draft.copy(secondLockEntity = it) }, placeholder = "lock.entrance_door")
             ShField("Floodlights", draft.floodlightsEntity, { draft = draft.copy(floodlightsEntity = it) }, placeholder = "light.outside")
             ShField("Indoor lights", draft.indoorLightsEntity, { draft = draft.copy(indoorLightsEntity = it) }, placeholder = "light.inside")
             ShField("Siren", draft.alarmsEntity, { draft = draft.copy(alarmsEntity = it) }, placeholder = "input_boolean.all_sirens")

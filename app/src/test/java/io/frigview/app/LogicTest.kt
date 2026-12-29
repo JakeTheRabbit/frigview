@@ -296,4 +296,147 @@ class LogicTest {
         assertEquals(false, lockStateOf("unlocked"))
         listOf("jammed", "locking", "unavailable", "unknown", null).forEach { assertNull(lockStateOf(it)) }
     }
+
+    @Test fun scrubDoubleTapTogglesEitherRecordedOrLiveMaximize() {
+        // Double-tap Recorded from Split -> RECORDED; double-tap Recorded again -> SPLIT
+        assertEquals(ScrubVideoFocus.RECORDED, toggleScrubVideoFocus(ScrubVideoFocus.SPLIT, ScrubVideoFocus.RECORDED))
+        assertEquals(ScrubVideoFocus.SPLIT, toggleScrubVideoFocus(ScrubVideoFocus.RECORDED, ScrubVideoFocus.RECORDED))
+        // Double-tap Live from Split -> LIVE; double-tap Live again -> SPLIT
+        assertEquals(ScrubVideoFocus.LIVE, toggleScrubVideoFocus(ScrubVideoFocus.SPLIT, ScrubVideoFocus.LIVE))
+        assertEquals(ScrubVideoFocus.SPLIT, toggleScrubVideoFocus(ScrubVideoFocus.LIVE, ScrubVideoFocus.LIVE))
+        // Switching directly between RECORDED and LIVE
+        assertEquals(ScrubVideoFocus.LIVE, toggleScrubVideoFocus(ScrubVideoFocus.RECORDED, ScrubVideoFocus.LIVE))
+        assertEquals(ScrubVideoFocus.RECORDED, toggleScrubVideoFocus(ScrubVideoFocus.LIVE, ScrubVideoFocus.RECORDED))
+        // Explicit SPLIT always returns SPLIT
+        assertEquals(ScrubVideoFocus.SPLIT, toggleScrubVideoFocus(ScrubVideoFocus.RECORDED, ScrubVideoFocus.SPLIT))
+    }
+
+    @Test fun timelineZoomScalesFromWholeDayToFiveSecondsWithAdaptiveSkips() {
+        assertEquals(86_400_000L, SCRUB_ZOOM_LEVELS.first().spanMs)
+        assertEquals("24h", SCRUB_ZOOM_LEVELS.first().label)
+        assertEquals(5_000L, SCRUB_ZOOM_LEVELS.last().spanMs)
+        assertEquals("1h", scrubZoomLevel(DEFAULT_SCRUB_ZOOM_INDEX).label)
+        // Spans strictly decrease from 24h down to 5s; bigStep > smallStep at every zoom level
+        for (i in SCRUB_ZOOM_LEVELS.indices) {
+            val z = SCRUB_ZOOM_LEVELS[i]
+            assertTrue(z.bigStepMs > z.smallStepMs)
+            assertTrue(z.smallStepMs > 0L)
+            if (i > 0) assertTrue(z.spanMs < SCRUB_ZOOM_LEVELS[i - 1].spanMs)
+        }
+        // Clamps out-of-bounds indices safely
+        assertEquals("24h", scrubZoomLevel(-5).label)
+        assertEquals("5s", scrubZoomLevel(999).label)
+    }
+
+    @Test fun reviewCameraAndAreaFiltersWorkAcrossAlertsAndEvents() {
+        val cams = listOf(
+            CameraInfo("front_gate", "Front Gate", "s", "m", isOutdoor = true, groups = listOf("front"), zones = listOf("driveway")),
+            CameraInfo("back_yard", "Back Yard", "s", "m", isOutdoor = true, groups = listOf("back"), zones = listOf("patio")),
+            CameraInfo("garage", "Garage", "s", "m", isOutdoor = false, groups = listOf("indoor"), zones = emptyList()),
+        )
+        val areas = reviewAreaOptions(cams)
+        val outdoor = areas.first { it.kind == ReviewAreaKind.OUTDOOR }
+        val frontGroup = areas.first { it.kind == ReviewAreaKind.GROUP && it.key == "front" }
+        val drivewayZone = areas.first { it.kind == ReviewAreaKind.ZONE && it.key == "driveway" }
+
+        val alerts = listOf(
+            PendingAlert("1", "home", "Home", "front_gate", "Person", true, timestampSec = 100),
+            PendingAlert("2", "home", "Home", "back_yard", "Car", false, timestampSec = 90),
+            PendingAlert("3", "home", "Home", "garage", "Person", true, timestampSec = 80),
+        )
+
+        assertEquals(listOf("1", "2"), filterAlertsByCameraAndArea(alerts, cams, null, outdoor).map { it.id })
+        assertEquals(listOf("1"), filterAlertsByCameraAndArea(alerts, cams, null, frontGroup).map { it.id })
+        assertEquals(listOf("2"), filterAlertsByCameraAndArea(alerts, cams, "back_yard", outdoor).map { it.id })
+        assertTrue(filterAlertsByCameraAndArea(alerts, cams, "garage", outdoor).isEmpty())
+
+        assertEquals(listOf("front_gate", "back_yard") to emptyList<String>(), resolveEventQueryFilters(cams, null, outdoor))
+        assertEquals(emptyList<String>() to listOf("driveway"), resolveEventQueryFilters(cams, null, drivewayZone))
+        assertEquals(listOf("front_gate") to listOf("driveway"), resolveEventQueryFilters(cams, "front_gate", drivewayZone))
+        assertNull(resolveEventQueryFilters(cams, "garage", outdoor))
+        assertNull(resolveEventQueryFilters(cams, "back_yard", drivewayZone))
+    }
+
+    @Test fun hidingAndShowingCamerasOnMainViewIsSiteScoped() {
+        val cams = listOf(
+            CameraInfo("gate", "Gate", "s", "m", true),
+            CameraInfo("shed", "Shed", "s", "m", true),
+        )
+        val hidden1 = toggleHiddenCamera(emptySet(), "home", "shed")
+        assertEquals(listOf("gate"), filterVisibleCameras(cams, "home", hidden1).map { it.id })
+        // Other site is untouched
+        assertEquals(listOf("gate", "shed"), filterVisibleCameras(cams, "work", hidden1).map { it.id })
+        // Toggling again makes it visible
+        val hidden2 = toggleHiddenCamera(hidden1, "home", "shed")
+        assertEquals(listOf("gate", "shed"), filterVisibleCameras(cams, "home", hidden2).map { it.id })
+    }
+
+    @Test fun arbitraryTimelineTapAndClipInOutRangeWorkAnywhere() {
+        // Top = 1000s, span = 100s -> y=0 is 1000s, y=50% is 950s, y=100% is 900s
+        assertEquals(1_000_000L, timelineYToEpochMs(0f, 500, 1_000_000L, 100_000L))
+        assertEquals(950_000L, timelineYToEpochMs(250f, 500, 1_000_000L, 100_000L))
+        assertEquals(900_000L, timelineYToEpochMs(500f, 500, 1_000_000L, 100_000L))
+
+        // Both In and Out set (even if Out was marked before In)
+        assertEquals(100L to 145L, computeClipRangeSec(120_000L, 100_000L, 145_000L))
+        assertEquals(100L to 145L, computeClipRangeSec(120_000L, 145_000L, 100_000L))
+        // Only In set, playhead moved forward -> In..playhead
+        assertEquals(100L to 135L, computeClipRangeSec(135_000L, 100_000L, null))
+        // Only In set, playhead still at In -> In..In+30s
+        assertEquals(100L to 130L, computeClipRangeSec(100_000L, 100_000L, null))
+        // Only Out set, playhead moved earlier -> playhead..Out
+        assertEquals(80L to 120L, computeClipRangeSec(80_000L, null, 120_000L))
+        // Neither set -> 30s centered on playhead
+        assertEquals(85L to 115L, computeClipRangeSec(100_000L, null, null))
+    }
+
+    @Test fun homeConsoleCameraSelectionGridAndDoorServices() {
+        val cams = listOf(
+            CameraInfo("front", "Front", "s", "m", isOutdoor = true),
+            CameraInfo("driveway", "Driveway", "s", "m", isOutdoor = true),
+            CameraInfo("hall", "Hall", "s", "m", isOutdoor = false),
+        )
+        // Defaults to outdoor cameras when not configured
+        assertEquals(listOf("front", "driveway"), selectHomeConsoleCameras(cams, emptyList()).map { it.id })
+        // Respects explicit user order & selection
+        assertEquals(listOf("hall", "front"), selectHomeConsoleCameras(cams, listOf("hall", "front", "deleted")).map { it.id })
+        // Non-scrolling grid columns adapt cleanly
+        assertEquals(1, homeConsoleGridCols(1))
+        assertEquals(1, homeConsoleGridCols(2))
+        assertEquals(2, homeConsoleGridCols(4))
+        assertEquals(2, homeConsoleGridCols(6))
+        assertEquals(3, homeConsoleGridCols(7))
+        // Door services support locks, momentary buttons, switches, covers, and scripts
+        assertEquals("lock" to "unlock", doorServiceFor("lock.front_door", lock = false))
+        assertEquals("lock" to "lock", doorServiceFor("lock.front_door", lock = true))
+        assertEquals("button" to "press", doorServiceFor("button.entrance_door", lock = false))
+        assertEquals("switch" to "turn_on", doorServiceFor("switch.door_strike", lock = false))
+        assertEquals("cover" to "open_cover", doorServiceFor("cover.gate", lock = false))
+        assertEquals("script" to "open_entrance", doorServiceFor("script.open_entrance", lock = false))
+    }
+
+    @Test fun homeConsoleDragReorderAndExpandShrinkPackingWorkCleanly() {
+        val order = listOf("front", "driveway", "gate", "yard")
+        assertEquals(listOf("driveway", "gate", "front", "yard"), moveHomeCamera(order, "front", "gate"))
+        assertEquals(listOf("yard", "front", "driveway", "gate"), moveHomeCamera(order, "yard", "front"))
+        assertEquals(order, moveHomeCamera(order, "front", "front"))
+        assertEquals(order, moveHomeCamera(order, "missing", "front"))
+
+        // Stepping size clamps cleanly between SMALL and WIDE
+        assertEquals(HomeTileSize.BIG, stepHomeTileSize(HomeTileSize.NORMAL, +1))
+        assertEquals(HomeTileSize.WIDE, stepHomeTileSize(HomeTileSize.BIG, +1))
+        assertEquals(HomeTileSize.WIDE, stepHomeTileSize(HomeTileSize.WIDE, +1))
+        assertEquals(HomeTileSize.SMALL, stepHomeTileSize(HomeTileSize.NORMAL, -1))
+        assertEquals(HomeTileSize.SMALL, stepHomeTileSize(HomeTileSize.SMALL, -1))
+
+        // WIDE camera gets its own full-width row; BIG + SMALL share a row with weighted widths & taller/shorter rows
+        val cams = order.map { CameraInfo(it, it, "s", "m", true) }
+        val rows = packHomeConsoleRows(cams, mapOf("front" to "WIDE", "driveway" to "BIG", "gate" to "SMALL"))
+        assertEquals(3, rows.size)
+        assertEquals(listOf("front"), rows[0].items.map { it.first.id })
+        assertEquals(HomeTileSize.WIDE.rowWeight, rows[0].rowWeight, 0.001f)
+        assertEquals(listOf("driveway", "gate"), rows[1].items.map { it.first.id })
+        assertTrue(rows[1].items[0].second.colWeight > rows[1].items[1].second.colWeight)
+        assertEquals(listOf("yard"), rows[2].items.map { it.first.id })
+    }
 }
