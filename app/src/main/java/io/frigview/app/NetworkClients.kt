@@ -245,48 +245,74 @@ object FrigateApi {
 
     private fun cleanUrl(url: String): String = url.trim().trimEnd('/')
 
+    private fun localCandidates(site: SiteConfig): List<String> =
+        expandFrigateCandidates(site.baseUrl, isExternal = false)
+
+    private fun externalCandidates(site: SiteConfig): List<String> =
+        expandFrigateCandidates(site.externalUrl, isExternal = true)
+
+    private fun allCandidates(site: SiteConfig): List<String> =
+        (localCandidates(site) + externalCandidates(site)).distinct()
+
     fun effectiveBase(site: SiteConfig): String {
-        val local = cleanUrl(site.baseUrl)
-        val ext = cleanUrl(site.externalUrl)
+        val candidates = allCandidates(site)
         val cached = resolvedBases.getEvenStale(site.id)
-        if (cached != null && (cached == local || cached == ext) && cached.isNotBlank()) return cached
-        return local.ifBlank { ext }
+        if (cached != null && cached in candidates) return cached
+        return candidates.firstOrNull().orEmpty()
     }
 
     fun isUsingExternalProxy(site: SiteConfig): Boolean {
-        val ext = cleanUrl(site.externalUrl)
-        return ext.isNotBlank() && effectiveBase(site) == ext
+        val ext = externalCandidates(site)
+        return ext.isNotEmpty() && effectiveBase(site) in ext
     }
 
-    /**
-     * Automatically selects the fastest reachable base URL for a site and caches the decision
-     * for 5 minutes (invalidated immediately on network transition or failover) so we don't fire
-     * a redundant /api/version probe on every poll cycle.
-     */
-    suspend fun resolveActiveBase(site: SiteConfig, force: Boolean = false): String = withContext(Dispatchers.IO) {
-        val local = cleanUrl(site.baseUrl)
-        val ext = cleanUrl(site.externalUrl)
-        if (local.isBlank()) {
-            if (ext.isNotBlank()) resolvedBases.put(site.id, ext)
-            return@withContext ext
-        }
-        if (ext.isBlank()) {
-            resolvedBases.put(site.id, local)
-            return@withContext local
-        }
-        if (!force) {
-            val cached = resolvedBases.getIfFresh(site.id)
-            if (cached != null && (cached == local || cached == ext)) return@withContext cached
-        }
+    /** Probes a list of candidate URLs in parallel and returns the highest-priority reachable one. */
+    private suspend fun probeFirstReachable(site: SiteConfig, candidates: List<String>): String? = coroutineScope {
+        if (candidates.isEmpty()) return@coroutineScope null
         val probeClient = NetworkClients.clientFor(site).newBuilder()
             .connectTimeout(2200, TimeUnit.MILLISECONDS)
             .readTimeout(2500, TimeUnit.MILLISECONDS)
             .build()
-        val localReachable = runCatching {
-            val req = Request.Builder().url("$local/api/version").get().build()
-            probeClient.newCall(req).execute().use { it.code in 200..499 }
-        }.getOrDefault(false)
-        val chosen = if (localReachable) local else ext
+        var sawCertError = false
+        val results = candidates.map { candidate ->
+            async(Dispatchers.IO) {
+                val ok = runCatching {
+                    val req = Request.Builder().url("$candidate/api/version").get().build()
+                    probeClient.newCall(req).execute().use { it.code in 200..499 }
+                }.onFailure { err ->
+                    if (err is SSLException) sawCertError = true
+                }.getOrDefault(false)
+                if (ok) candidate else null
+            }
+        }.map { it.await() }
+        val winner = results.firstOrNull { it != null }
+        if (winner == null && sawCertError) problems[site.id] = SiteProblem.CERTIFICATE
+        winner
+    }
+
+    /**
+     * Automatically selects the fastest reachable base URL for a site and caches the decision
+     * for 5 minutes (invalidated immediately on network transition or failover).
+     * Supports full URLs (skips guessing) AND bare hostnames like `frigate.home` (probes usual
+     * protocol/port suspects in parallel).
+     */
+    suspend fun resolveActiveBase(site: SiteConfig, force: Boolean = false): String = withContext(Dispatchers.IO) {
+        val local = localCandidates(site)
+        val ext = externalCandidates(site)
+        val all = (local + ext).distinct()
+        if (all.isEmpty()) return@withContext ""
+        // Single explicit URL configured: skip all guessing!
+        if (all.size == 1) {
+            resolvedBases.put(site.id, all.first())
+            return@withContext all.first()
+        }
+        if (!force) {
+            val cached = resolvedBases.getIfFresh(site.id)
+            if (cached != null && cached in all) return@withContext cached
+        }
+        val chosen = probeFirstReachable(site, local)
+            ?: probeFirstReachable(site, ext)
+            ?: all.first()
         resolvedBases.put(site.id, chosen)
         chosen
     }
@@ -294,7 +320,7 @@ object FrigateApi {
     private fun base(site: SiteConfig): String = effectiveBase(site)
 
     suspend fun testConnection(site: SiteConfig): Result<String> = withContext(Dispatchers.IO) {
-        if (!site.hasAnyUrl()) return@withContext Result.failure(IllegalStateException("Enter a Frigate URL or External Proxy URL first"))
+        if (!site.hasAnyUrl()) return@withContext Result.failure(IllegalStateException("Enter a Frigate hostname or URL first"))
         if (site.clientCertPath.isNotBlank()) {
             NetworkClients.inspectClientCert(site.clientCertPath, site.clientCertPassword).onFailure {
                 return@withContext Result.failure(IllegalStateException("mTLS cert error: ${it.message}"))
@@ -319,9 +345,9 @@ object FrigateApi {
                 val text = resp.body?.string().orEmpty()
                 val root = json.parseToJsonElement(text).jsonObject
                 val camCount = root["cameras"]?.jsonObject?.size ?: 0
-                val via = if (isUsingExternalProxy(site)) "External Proxy" else "Direct URL"
+                val via = if (isUsingExternalProxy(site)) "External Proxy" else "Direct"
                 val mtlsTag = if (site.clientCertPath.isNotBlank()) " + mTLS" else ""
-                "Connected via $via$mtlsTag ($camCount cameras)"
+                "Connected ($via$mtlsTag) at $activeUrl — $camCount cameras"
             }
         }
     }
@@ -371,7 +397,7 @@ object FrigateApi {
     }
 
     private fun relativePath(site: SiteConfig, url: String): String =
-        listOf(cleanUrl(site.baseUrl), cleanUrl(site.externalUrl))
+        allCandidates(site)
             .firstOrNull { it.isNotBlank() && url.startsWith("$it/") }
             ?.let { url.removePrefix(it) } ?: url
 
@@ -396,10 +422,11 @@ object FrigateApi {
                 ensureLogin(site, force = true)
                 return@withContext runCatching { callOn(currentBase).second }.getOrNull()
             }
-            // Try the other address only when this one can't be reached. A 404 is a real answer.
+            // Try another address/candidate only when this one can't be reached. A 404 is a real answer.
             if (code != 0 && code !in 502..504) return@withContext null
-            val alt = if (currentBase == cleanUrl(site.baseUrl)) cleanUrl(site.externalUrl) else cleanUrl(site.baseUrl)
-            if (alt.isBlank() || alt == currentBase) return@withContext null
+            val remaining = allCandidates(site).filterNot { it == currentBase }
+            if (remaining.isEmpty()) return@withContext null
+            val alt = probeFirstReachable(site, remaining) ?: remaining.first()
             resolvedBases.put(site.id, alt)
             ensureLogin(site, force = true)
             runCatching { callOn(alt).second }.getOrNull()
@@ -830,47 +857,65 @@ object HomeAssistantApi {
 
     private fun cleanUrl(url: String): String = url.trim().trimEnd('/')
 
+    private fun localHaCandidates(site: SiteConfig): List<String> =
+        expandHomeAssistantCandidates(site.haUrl, isExternal = false)
+
+    private fun externalHaCandidates(site: SiteConfig): List<String> =
+        expandHomeAssistantCandidates(site.haExternalUrl, isExternal = true)
+
+    private fun allHaCandidates(site: SiteConfig): List<String> =
+        (localHaCandidates(site) + externalHaCandidates(site)).distinct()
+
     fun effectiveHaBase(site: SiteConfig): String {
-        val local = cleanUrl(site.haUrl)
-        val ext = cleanUrl(site.haExternalUrl)
+        val all = allHaCandidates(site)
         val cached = resolvedHaBases.getEvenStale(site.id)
-        if (cached != null && (cached == local || cached == ext) && cached.isNotBlank()) return cached
-        return local.ifBlank { ext }
+        if (cached != null && cached in all) return cached
+        return all.firstOrNull().orEmpty()
     }
 
     fun isUsingHaCloud(site: SiteConfig): Boolean {
-        val base = effectiveHaBase(site).lowercase()
-        return base.contains("nabu.casa") || (site.haExternalUrl.isNotBlank() && base == cleanUrl(site.haExternalUrl).lowercase())
+        val base = effectiveHaBase(site)
+        return base.lowercase().contains("nabu.casa") || base in externalHaCandidates(site)
+    }
+
+    private suspend fun probeFirstReachableHa(site: SiteConfig, candidates: List<String>): String? = coroutineScope {
+        if (candidates.isEmpty()) return@coroutineScope null
+        val results = candidates.map { candidate ->
+            async(Dispatchers.IO) {
+                val probeClient = NetworkClients.haClientFor(site, candidate).newBuilder()
+                    .connectTimeout(2000, TimeUnit.MILLISECONDS)
+                    .readTimeout(2500, TimeUnit.MILLISECONDS)
+                    .build()
+                val ok = runCatching {
+                    val req = buildHaReqBuilder(site, "$candidate/api/").get().build()
+                    probeClient.newCall(req).execute().use { it.code in 200..499 }
+                }.getOrDefault(false)
+                if (ok) candidate else null
+            }
+        }.map { it.await() }
+        results.firstOrNull { it != null }
     }
 
     /**
-     * Resolves the fastest reachable Home Assistant URL with a 5-minute TTL cache so we don't
-     * re-probe /api/ on every poll tick.
+     * Resolves the fastest reachable Home Assistant URL with a 5-minute TTL cache.
+     * Supports explicit URLs (skips guessing) AND bare hostnames like `homeassistant.local` or `xyz.ui.nabu.casa`.
      */
     suspend fun resolveActiveHaBase(site: SiteConfig, force: Boolean = false): String = withContext(Dispatchers.IO) {
-        val local = cleanUrl(site.haUrl)
-        val ext = cleanUrl(site.haExternalUrl)
-        if (local.isBlank()) {
-            if (ext.isNotBlank()) resolvedHaBases.put(site.id, ext)
-            return@withContext ext
-        }
-        if (ext.isBlank()) {
-            resolvedHaBases.put(site.id, local)
-            return@withContext local
+        val local = localHaCandidates(site)
+        val ext = externalHaCandidates(site)
+        val all = (local + ext).distinct()
+        if (all.isEmpty()) return@withContext ""
+        if (all.size == 1) {
+            resolvedHaBases.put(site.id, all.first())
+            return@withContext all.first()
         }
         if (!force) {
             val cached = resolvedHaBases.getIfFresh(site.id)
-            if (cached != null && (cached == local || cached == ext)) return@withContext cached
+            if (cached != null && cached in all) return@withContext cached
         }
-        val probeClient = NetworkClients.haClientFor(site, local).newBuilder()
-            .connectTimeout(2000, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
-            .build()
-        val localOk = runCatching {
-            val req = buildHaReqBuilder(site, "$local/api/").get().build()
-            probeClient.newCall(req).execute().use { it.code in 200..499 }
-        }.getOrDefault(false)
-        val chosen = if (localOk) local else ext
+        val chosen = probeFirstReachableHa(site, local)
+            ?: probeFirstReachableHa(site, ext)
+            ?: all.first()
         resolvedHaBases.put(site.id, chosen)
         chosen
     }
@@ -914,14 +959,14 @@ object HomeAssistantApi {
     }
 
     private fun altHaBase(site: SiteConfig, current: String): String {
-        val local = cleanUrl(site.haUrl)
-        val ext = cleanUrl(site.haExternalUrl)
-        return if (current == local) ext else local
+        val local = localHaCandidates(site)
+        val ext = externalHaCandidates(site)
+        return if (current in local) ext.firstOrNull().orEmpty() else local.firstOrNull().orEmpty()
     }
 
     suspend fun testHaConnection(site: SiteConfig): Result<String> = withContext(Dispatchers.IO) {
         if (!site.hasHaConfigured()) {
-            return@withContext Result.failure(IllegalStateException("Enter Home Assistant URL (or Nabu Casa Cloud URL) & Long-Lived Token"))
+            return@withContext Result.failure(IllegalStateException("Enter Home Assistant hostname/URL & Long-Lived Token"))
         }
         val active = resolveActiveHaBase(site, force = true)
         if (active.isBlank()) return@withContext Result.failure(IllegalStateException("No Home Assistant URL configured"))
@@ -938,10 +983,10 @@ object HomeAssistantApi {
                 }
                 val via = when {
                     active.lowercase().contains("nabu.casa") -> "Home Assistant Cloud (Nabu Casa)"
-                    active == cleanUrl(site.haExternalUrl) && site.haExternalUrl.isNotBlank() -> "External HA Proxy"
+                    active in externalHaCandidates(site) -> "External HA Proxy"
                     else -> "Local Home Assistant"
                 }
-                "Connected via $via"
+                "Connected via $via ($active)"
             }
         }
     }

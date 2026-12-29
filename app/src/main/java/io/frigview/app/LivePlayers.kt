@@ -145,13 +145,14 @@ object LivePlayers {
         val live = Live(key, player, tracks)
         live.mute(mute)
         player.playWhenReady = true
-        val useDirectRtsp = site.rtspBaseUrl.isNotBlank() && !FrigateApi.isUsingExternalProxy(site)
+        val rtspBase = normalizeRtspUrl(site.rtspBaseUrl)
+        val useDirectRtsp = rtspBase.isNotBlank() && !FrigateApi.isUsingExternalProxy(site)
         player.setMediaSource(
             if (useDirectRtsp) {
                 RtspMediaSource.Factory()
                     .setForceUseRtpTcp(true)
                     .setTimeoutMs(5000)
-                    .createMediaSource(MediaItem.fromUri("${site.rtspBaseUrl.trim().trimEnd('/')}/$streamName"))
+                    .createMediaSource(MediaItem.fromUri("$rtspBase/$streamName"))
             } else {
                 ProgressiveMediaSource.Factory(
                     FrigateMseDataSource.Factory(site, FrigateApi.mseWsUrl(site, streamName)),

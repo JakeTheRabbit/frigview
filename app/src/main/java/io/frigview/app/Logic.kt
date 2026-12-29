@@ -299,7 +299,123 @@ fun isLanHost(host: String?): Boolean {
     return parts.size == 1 || listOf(".local", ".lan", ".home", ".internal", ".home.arpa").any { h.endsWith(it) }
 }
 
-fun hostOf(url: String): String? = runCatching { URI(url.trim()).host?.lowercase() }.getOrNull()
+fun hostOf(url: String): String? {
+    val t = url.trim()
+    if (t.isEmpty()) return null
+    val withScheme = if ("://" in t) t else "http://$t"
+    return runCatching { URI(withScheme).host?.lowercase() }.getOrNull()
+}
+
+private val HAS_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+/**
+ * Splits a scheme-less host input (e.g. `frigate.home`, `192.168.1.50:5000`, `home.example.com/frigate`,
+ * `[::1]:8971`) into `(authority, hostOnly, explicitPort, path)`.
+ */
+private fun parseBareHostInput(raw: String): Quad? {
+    val trimmed = raw.trim().trimEnd('/')
+    if (trimmed.isEmpty()) return null
+    val slashIdx = trimmed.indexOf('/')
+    val authority = if (slashIdx >= 0) trimmed.substring(0, slashIdx) else trimmed
+    val path = if (slashIdx >= 0) trimmed.substring(slashIdx) else ""
+    if (authority.isBlank()) return null
+
+    // Handle optional userinfo (user:pass@host:port) and IPv6 brackets ([::1]:5000)
+    val afterAt = authority.substringAfter('@')
+    val (hostOnly, port) = if (afterAt.startsWith('[')) {
+        val close = afterAt.indexOf(']')
+        if (close < 0) return null
+        val h = afterAt.substring(0, close + 1)
+        val rest = afterAt.substring(close + 1)
+        val p = if (rest.startsWith(':')) rest.substring(1).toIntOrNull() else null
+        h to p
+    } else {
+        val colon = afterAt.lastIndexOf(':')
+        val p = if (colon > 0) afterAt.substring(colon + 1).toIntOrNull() else null
+        if (p != null) afterAt.substring(0, colon) to p else afterAt to null
+    }
+    return Quad(authority, hostOnly, port, path)
+}
+
+private data class Quad(val authority: String, val hostOnly: String, val port: Int?, val path: String)
+
+/**
+ * Expands a Frigate address into candidate URLs to probe.
+ * - Full URLs (`http://...` or `https://...`) are returned verbatim with zero guessing.
+ * - Bare hostnames (e.g. `frigate.home`, `192.168.1.50`, `frigate.home:5000`, `frigate.example.com/frigate`)
+ *   expand into the usual protocol & port suspects in priority order.
+ */
+fun expandFrigateCandidates(raw: String, isExternal: Boolean = false): List<String> {
+    val trimmed = raw.trim().trimEnd('/')
+    if (trimmed.isEmpty()) return emptyList()
+    if (HAS_SCHEME.containsMatchIn(trimmed)) return listOf(trimmed)
+    val (authority, hostOnly, port, path) = parseBareHostInput(trimmed) ?: return emptyList()
+    if (port != null) {
+        return when (port) {
+            5000, 80 -> listOf("http://$authority$path", "https://$authority$path")
+            else -> listOf("https://$authority$path", "http://$authority$path")
+        }
+    }
+    val lan = !isExternal && isLanHost(hostOnly)
+    return if (lan) {
+        listOf(
+            "https://$authority$path",
+            "https://$authority:8971$path",
+            "http://$authority:5000$path",
+            "http://$authority$path",
+        )
+    } else {
+        listOf(
+            "https://$authority$path",
+            "http://$authority$path",
+            "https://$authority:8971$path",
+            "http://$authority:5000$path",
+        )
+    }
+}
+
+/**
+ * Expands a Home Assistant address into candidate URLs to probe.
+ * - Full URLs (`http://...` or `https://...`) are returned verbatim with zero guessing.
+ * - Bare hostnames (e.g. `homeassistant.local`, `ha.home`, `xyz.ui.nabu.casa`) expand to common HA ports/protocols.
+ */
+fun expandHomeAssistantCandidates(raw: String, isExternal: Boolean = false): List<String> {
+    val trimmed = raw.trim().trimEnd('/')
+    if (trimmed.isEmpty()) return emptyList()
+    if (HAS_SCHEME.containsMatchIn(trimmed)) return listOf(trimmed)
+    val (authority, hostOnly, port, path) = parseBareHostInput(trimmed) ?: return emptyList()
+    if (port != null) {
+        return when (port) {
+            8123, 80 -> listOf("http://$authority$path", "https://$authority$path")
+            else -> listOf("https://$authority$path", "http://$authority$path")
+        }
+    }
+    val isCloudOrExternal = isExternal || hostOnly.lowercase().contains("nabu.casa") || !isLanHost(hostOnly)
+    return if (isCloudOrExternal) {
+        listOf(
+            "https://$authority$path",
+            "http://$authority:8123$path",
+            "https://$authority:8123$path",
+            "http://$authority$path",
+        )
+    } else {
+        listOf(
+            "http://$authority:8123$path",
+            "https://$authority$path",
+            "https://$authority:8123$path",
+            "http://$authority$path",
+        )
+    }
+}
+
+/** Normalizes an RTSP base address, accepting bare hostnames like `frigate.home` -> `rtsp://frigate.home:8554`. */
+fun normalizeRtspUrl(raw: String): String {
+    val trimmed = raw.trim().trimEnd('/')
+    if (trimmed.isEmpty()) return ""
+    if (HAS_SCHEME.containsMatchIn(trimmed)) return trimmed
+    val (authority, _, port, path) = parseBareHostInput(trimmed) ?: return "rtsp://$trimmed"
+    return if (port != null) "rtsp://$authority$path" else "rtsp://$authority:8554$path"
+}
 
 private val URL_LOGIN = Regex("(?<=://)[^/@]+@")
 

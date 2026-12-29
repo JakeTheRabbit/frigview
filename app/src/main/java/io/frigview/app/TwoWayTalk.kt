@@ -235,11 +235,12 @@ class TwoWayTalkSession {
     }
 
     private fun resolveRtspUrl(site: SiteConfig, camera: CameraInfo): String? {
-        if (site.rtspBaseUrl.isNotBlank()) {
-            return "${site.rtspBaseUrl.trim().trimEnd('/')}/${camera.mainStream}"
+        val rtspBase = normalizeRtspUrl(site.rtspBaseUrl)
+        if (rtspBase.isNotBlank()) {
+            return "$rtspBase/${camera.mainStream}"
         }
         // Fallback: try standard go2rtc port 8554 on the Frigate host
-        val host = runCatching { URI(site.baseUrl.trim()).host }.getOrNull() ?: return null
+        val host = hostOf(site.baseUrl) ?: return null
         return "rtsp://$host:8554/${camera.mainStream}"
     }
 

@@ -420,13 +420,13 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
         if (!open) return@ShCard
 
         ShField("Name", draft.name, { draft = draft.copy(name = it) })
-        ShField("Address at home", draft.baseUrl, { draft = draft.copy(baseUrl = it) }, placeholder = "http://192.168.1.50:5000")
+        ShField("Address at home", draft.baseUrl, { draft = draft.copy(baseUrl = it) }, placeholder = "frigate.home or http://192.168.1.50:5000")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ShField("User", draft.username, { draft = draft.copy(username = it) }, Modifier.weight(1f), placeholder = "Optional")
             ShField("Password", draft.password, { draft = draft.copy(password = it) }, Modifier.weight(1f), placeholder = "Optional", secret = true)
         }
         ShField("Outdoor cameras", outdoorCsv, { outdoorCsv = it }, placeholder = "Gate, Driveway")
-        ShField("Address for talking (RTSP)", draft.rtspBaseUrl, { draft = draft.copy(rtspBaseUrl = it) }, placeholder = "rtsp://192.168.1.50:8554")
+        ShField("Address for talking (RTSP)", draft.rtspBaseUrl, { draft = draft.copy(rtspBaseUrl = it) }, placeholder = "frigate.home or rtsp://192.168.1.50:8554")
         passwordNames.forEach { name ->
             ShField("Camera password $name", draft.cameraPasswords[name].orEmpty(), { draft = draft.copy(cameraPasswords = draft.cameraPasswords + (name to it)) }, placeholder = "Needed to talk", secret = true)
         }
@@ -441,7 +441,7 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
         }
         Fold("Away from home", if (away.isEmpty()) "Not set up" else away.joinToString(", ").replaceFirstChar { it.uppercase() }, showAway) { showAway = !showAway }
         if (showAway) {
-            ShField("Outside address", draft.externalUrl, { draft = draft.copy(externalUrl = it) }, placeholder = "https://frigate.example.com")
+            ShField("Outside address", draft.externalUrl, { draft = draft.copy(externalUrl = it) }, placeholder = "frigate.example.com")
             Text("Extra headers your proxy needs", color = TextBright, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item { UniFiFilterPill("Pangolin", false) { addHeaders("P-Access-Token-Id", "P-Access-Token") } }
@@ -480,8 +480,8 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
         ShDivider()
         Fold("Home Assistant", if (draft.hasHaConfigured()) "Connected to this server" else "Doors, lights and sirens. Optional.", showHa) { showHa = !showHa }
         if (showHa) {
-            ShField("Address at home", draft.haUrl, { draft = draft.copy(haUrl = it) }, placeholder = "http://192.168.1.50:8123")
-            ShField("Outside or cloud address", draft.haExternalUrl, { draft = draft.copy(haExternalUrl = it) }, placeholder = "https://example.ui.nabu.casa")
+            ShField("Address at home", draft.haUrl, { draft = draft.copy(haUrl = it) }, placeholder = "homeassistant.local or http://192.168.1.50:8123")
+            ShField("Outside or cloud address", draft.haExternalUrl, { draft = draft.copy(haExternalUrl = it) }, placeholder = "example.ui.nabu.casa")
             ShField("Long-lived access token", draft.haToken, { draft = draft.copy(haToken = it) }, secret = true)
             HeaderEditor(draft.haCustomHeaders) { draft = draft.copy(haCustomHeaders = it) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
