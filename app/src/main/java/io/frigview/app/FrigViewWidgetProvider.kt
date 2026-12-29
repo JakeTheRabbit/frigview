@@ -45,7 +45,7 @@ class FrigViewWidgetProvider : AppWidgetProvider() {
 
                 val alarmsOn = if (site.hasHaConfigured()) HomeAssistantApi.getBoolean(site, site.alarmsEntity) == true else false
                 val lightsOn = if (site.hasHaConfigured()) HomeAssistantApi.getBoolean(site, site.floodlightsEntity) == true else false
-                val alertCount = settings.pendingAlerts.size
+                val alertCount = filterAlertsForSite(settings.pendingAlerts, site.id).size
 
                 val openApp = PendingIntent.getActivity(
                     context, 0, Intent(context, MainActivity::class.java),

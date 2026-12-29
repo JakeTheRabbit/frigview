@@ -224,6 +224,7 @@ fun FullScreenLiveOverlay(
                 mute = muted,
                 fillCrop = true,
                 reconnectEpoch = reconnectEpoch,
+                snapshotCameraId = camera.id,
             )
         }
         return
@@ -381,6 +382,7 @@ fun FullScreenLiveOverlay(
                     mute = muted,
                     fillCrop = false,
                     reconnectEpoch = reconnectEpoch,
+                    snapshotCameraId = camera.id,
                 )
             }
             PictureTag(camera.label, Modifier.align(Alignment.TopStart).padding(12.dp), dot = LiveGreen)

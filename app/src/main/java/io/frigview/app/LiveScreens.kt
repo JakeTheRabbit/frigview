@@ -39,9 +39,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -172,6 +174,7 @@ fun SwipeableLiveWallScreen(
     reconnectEpoch: Int,
     onSwitchSite: (String) -> Unit,
     onCycleGrid: () -> Unit,
+    onToggleEco: () -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenReview: () -> Unit,
@@ -208,6 +211,7 @@ fun SwipeableLiveWallScreen(
             ha = haState[site.id] ?: HaSecuritySnapshot(),
             reconnectEpoch = reconnectEpoch,
             onCycleGrid = onCycleGrid,
+            onToggleEco = onToggleEco,
             onRefresh = onRefresh,
             onOpenSettings = onOpenSettings,
             onOpenReview = onOpenReview,
@@ -233,6 +237,7 @@ private fun LiveWallPage(
     ha: HaSecuritySnapshot,
     reconnectEpoch: Int,
     onCycleGrid: () -> Unit,
+    onToggleEco: () -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenReview: () -> Unit,
@@ -360,6 +365,11 @@ private fun LiveWallPage(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
+                UniFiFilterPill(
+                    text = if (settings.ecoMode) "Eco" else "Live",
+                    selected = settings.ecoMode,
+                    onClick = onToggleEco,
+                )
                 ShIconButton(
                     icon = when (cols) { 1 -> Icons.Outlined.ViewAgenda; 2 -> Icons.Outlined.GridView; else -> Icons.Outlined.ViewModule },
                     label = "Change grid size",
@@ -429,6 +439,7 @@ private fun LazyGridScope.cameraItems(
             reconnectEpoch = reconnectEpoch,
             isFavorite = "${site.id}:${cam.id}" in settings.favoriteCameras,
             compact = cols == 3 && !(large && entry === shown.first()),
+            ecoMode = settings.ecoMode,
             onToggleFavorite = { onToggleFavorite(site.id, cam.id) },
             onClick = { onOpenScrub(site.id, cam.id, System.currentTimeMillis() / 1000L - 45) },
             onExpand = { onOpenFullScreen(site.id, cam.id) },
@@ -445,9 +456,11 @@ private fun CompactSwipeAlertBanner(
     onTap: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     val state = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             if (value == SwipeToDismissBoxValue.StartToEnd || value == SwipeToDismissBoxValue.EndToStart) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onDismiss()
                 true
             } else false
@@ -539,9 +552,11 @@ fun CameraLiveCard(
     modifier: Modifier = Modifier,
     isFavorite: Boolean = false,
     compact: Boolean = false,
+    ecoMode: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
 ) {
     val hasPerson = "person" in activeLabels
+    val streamLive = shouldStreamLive(ecoMode = ecoMode, hasMotion = activeLabels.isNotEmpty())
     val border = when {
         hasPerson -> AlarmRed
         activeLabels.isNotEmpty() -> AccentCyan
@@ -556,13 +571,24 @@ fun CameraLiveCard(
             .border(if (activeLabels.isEmpty()) 1.dp else 2.dp, border, RoundedCornerShape(10.dp))
             .combinedClickable(onClick = onClick, onDoubleClick = onExpand),
     ) {
-        LiveCameraPlayer(
-            site = site,
-            streamName = camera.subStream,
-            modifier = Modifier.fillMaxSize(),
-            fillCrop = true,
-            reconnectEpoch = reconnectEpoch,
-        )
+        if (streamLive) {
+            LiveCameraPlayer(
+                site = site,
+                streamName = camera.subStream,
+                modifier = Modifier.fillMaxSize(),
+                fillCrop = true,
+                reconnectEpoch = reconnectEpoch,
+                snapshotCameraId = camera.id,
+            )
+        } else {
+            EcoCameraPreview(
+                site = site,
+                cameraId = camera.id,
+                modifier = Modifier.fillMaxSize(),
+                fillCrop = true,
+                reconnectEpoch = reconnectEpoch,
+            )
+        }
         PictureCaption(
             title = camera.label,
             trailing = if (compact) null else activeLabels.firstOrNull()?.let(::friendlyLabel),

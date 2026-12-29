@@ -33,9 +33,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,7 +98,7 @@ fun SplitScrubOverlay(
     reconnectEpoch: Int,
     isInPipMode: Boolean = false,
     onEnterPip: () -> Unit = {},
-    onSelectCamera: (String) -> Unit,
+    onSelectCamera: (String, Long) -> Unit,
     onOpenFullScreen: (String) -> Unit,
     onToggleAlarms: () -> Unit,
     onToggleFloodlights: () -> Unit,
@@ -104,6 +106,7 @@ fun SplitScrubOverlay(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val windowDurationSec = 7200L // 2-hour smooth sliding window
@@ -213,9 +216,14 @@ fun SplitScrubOverlay(
     }
 
     val initialVodSeekMs = ((currentEpochMs - windowStart * 1000L).coerceIn(0L, (windowEnd - windowStart) * 1000L))
-    val vodPlayer = remember(site.id, target.camera, windowStart, windowEnd, vodMuted) {
+    // Never recreate ExoPlayer when muting/unmuting: toggle trackSelector + volume live in <1ms!
+    val vodHandle = remember(site.id, target.camera, windowStart, windowEnd) {
         LivePlayers.recordingOpened()
-        buildVodPlayer(context, site, target.camera, windowStart, windowEnd, initialVodSeekMs, muteAudio = vodMuted)
+        buildVodPlayerHandle(context, site, target.camera, windowStart, windowEnd, initialVodSeekMs, muteAudio = vodMuted)
+    }
+    val vodPlayer = vodHandle.player
+    LaunchedEffect(vodHandle, vodMuted) {
+        vodHandle.setMuted(vodMuted)
     }
 
     LaunchedEffect(segmentsLoaded, vodPlayer) {
@@ -476,6 +484,7 @@ fun SplitScrubOverlay(
                                 mute = true,
                                 fillCrop = false,
                                 reconnectEpoch = reconnectEpoch,
+                                snapshotCameraId = target.camera,
                             )
                         }
                         PictureTag("Live", Modifier.align(Alignment.BottomEnd).padding(6.dp), dot = LiveGreen)
@@ -497,7 +506,45 @@ fun SplitScrubOverlay(
         }
 
         if (!multiCamSync) {
-            PictureTag(activeCamInfo.label, Modifier.align(Alignment.TopStart).padding(8.dp))
+            var camMenuOpen by remember { mutableStateOf(false) }
+            Box(Modifier.align(Alignment.TopStart).padding(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(UniFiGlass)
+                        .clickable(enabled = cameras.size > 1) { camMenuOpen = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(activeCamInfo.label, color = TextBright, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    if (cameras.size > 1) {
+                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Switch camera", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    }
+                }
+                DropdownMenu(
+                    expanded = camMenuOpen,
+                    onDismissRequest = { camMenuOpen = false },
+                    containerColor = PanelDark,
+                ) {
+                    cameras.forEach { cam ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = cam.label,
+                                    color = if (cam.id == target.camera) LiveGreen else TextBright,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (cam.id == target.camera) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
+                            onClick = {
+                                camMenuOpen = false
+                                if (cam.id != target.camera) onSelectCamera(cam.id, currentEpochSec)
+                            },
+                        )
+                    }
+                }
+            }
             PictureTag(formatDayClock(currentEpochSec), Modifier.align(Alignment.TopEnd).padding(8.dp))
         }
     }
@@ -673,12 +720,14 @@ fun SplitScrubOverlay(
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 item {
                     UniFiFilterPill(exportStartMs?.let { "Start ${formatPreciseTime(it, false)}" } ?: "Start here", exportStartMs != null) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         exportStartMs = currentEpochMs
                         if (exportEndMs != null && exportEndMs!! <= currentEpochMs) exportEndMs = currentEpochMs + 30_000L
                     }
                 }
                 item {
                     UniFiFilterPill(exportEndMs?.let { "End ${formatPreciseTime(it, false)}" } ?: "End here", exportEndMs != null) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         exportEndMs = currentEpochMs
                         if (exportStartMs != null && exportStartMs!! >= currentEpochMs) exportStartMs = (currentEpochMs - 30_000L).coerceAtLeast(0L)
                     }

@@ -183,18 +183,20 @@ private fun FrigViewRoot(
         settings.pendingAlerts.count { it.siteId == activeSite.id }
     }
 
-    // Keeps the wall's streams running behind the other screens, and for a minute after leaving the app.
-    val context = LocalContext.current
+    // Lifecycle-aware power management: pause polling & release parked decoders rapidly on background.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(activeSite, activeCams.map { it.subStream }, reconnectEpoch, lifecycle) {
+    LaunchedEffect(lifecycle) {
         lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }.distinctUntilChanged().collectLatest { inFront ->
-            if (inFront) {
-                LivePlayers.keepReady(context, activeSite, activeCams.map { it.subStream }, reconnectEpoch)
-            } else {
-                delay(60_000)
+            vm.setForeground(inFront)
+            if (!inFront) {
+                delay(3_000)
                 LivePlayers.stopAll()
             }
         }
+    }
+    LaunchedEffect(tab) {
+        vm.setActiveTab(tab)
+        if (tab !in setOf(0, 1)) LivePlayers.stopAll()
     }
     DisposableEffect(Unit) { onDispose { LivePlayers.stopAll() } }
 
@@ -239,7 +241,7 @@ private fun FrigViewRoot(
                     reconnectEpoch = reconnectEpoch,
                     isInPipMode = isInPipMode,
                     onEnterPip = onEnterPip,
-                    onSelectCamera = { cam -> vm.openScrub(t.siteId, cam, t.centerEpochSec) },
+                    onSelectCamera = { cam, epochSec -> vm.openScrub(t.siteId, cam, epochSec) },
                     onOpenFullScreen = { cam -> vm.openFullScreen(t.siteId, cam) },
                     onToggleAlarms = { vm.toggleAlarms(t.siteId) },
                     onToggleFloodlights = { vm.toggleFloodlights(t.siteId) },
@@ -275,6 +277,7 @@ private fun FrigViewRoot(
                                 reconnectEpoch = reconnectEpoch,
                                 onSwitchSite = { vm.switchSite(it) },
                                 onCycleGrid = { vm.setGridColumns(settings.gridColumns % 3 + 1) },
+                                onToggleEco = { vm.toggleEcoMode() },
                                 onRefresh = { vm.refreshAllSites() },
                                 onOpenSettings = { tab = 3 },
                                 onOpenReview = { tab = 2 },
@@ -344,24 +347,48 @@ private fun FrigViewRoot(
             }
         }
 
-        if (toast != null && !isInPipMode) {
-            Surface(
-                color = CardDark,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, UniFiHairline),
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 84.dp, start = 20.dp, end = 20.dp),
-            ) {
-                Text(
-                    text = toast!!,
-                    color = TextBright,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
-                )
+        toast?.let { msg ->
+            if (!isInPipMode) {
+                Surface(
+                    color = CardDark,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, UniFiHairline),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 84.dp, start = 20.dp, end = 20.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(
+                            start = 16.dp,
+                            end = if (msg.actionLabel != null) 8.dp else 16.dp,
+                            top = 10.dp,
+                            bottom = 10.dp,
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = msg.text,
+                            color = TextBright,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (msg.actionLabel != null && msg.onAction != null) {
+                            Text(
+                                text = msg.actionLabel,
+                                color = LiveGreen,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { msg.onAction.invoke() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }

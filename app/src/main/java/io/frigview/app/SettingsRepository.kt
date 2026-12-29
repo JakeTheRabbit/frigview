@@ -3,25 +3,51 @@ package io.frigview.app
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
+@OptIn(ExperimentalCoroutinesApi::class)
 object SettingsRepository {
-    private val json = Json {
+    private val storageJson = Json {
+        ignoreUnknownKeys = true
+        prettyPrint = false
+        encodeDefaults = true
+    }
+    private val exportJson = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
         encodeDefaults = true
     }
 
+    private val saveDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val saveScope = CoroutineScope(SupervisorJob() + saveDispatcher)
+    private val pendingSaves = Channel<AppSettings>(Channel.CONFLATED)
+
     private lateinit var appContext: Context
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    init {
+        saveScope.launch {
+            for (snapshot in pendingSaves) {
+                writeAtomically(snapshot)
+            }
+        }
+    }
 
     @Synchronized
     fun init(context: Context) {
@@ -31,7 +57,7 @@ object SettingsRepository {
         val file = settingsFile()
         if (file.exists()) {
             runCatching {
-                val loaded = json.decodeFromString<AppSettings>(file.readText())
+                val loaded = storageJson.decodeFromString<AppSettings>(file.readText())
                 val safe = if (loaded.sites.isEmpty()) {
                     loaded.copy(sites = listOf(defaultPrimarySite()), activeSiteId = "primary")
                 } else loaded
@@ -39,7 +65,7 @@ object SettingsRepository {
             }
         } else {
             _settings.value = migrateSettings(_settings.value)
-            save(_settings.value)
+            enqueueSave(_settings.value)
         }
         NetworkClients.syncSiteConfigs(_settings.value.sites)
     }
@@ -67,15 +93,31 @@ object SettingsRepository {
         _settings.value = next
         // Dropping clients also drops logins and the LAN/external choice, so only do it for real changes.
         if (next.sites != prev.sites) NetworkClients.syncSiteConfigs(next.sites)
-        save(next)
+        enqueueSave(next)
     }
 
-    private fun save(s: AppSettings) {
+    private fun enqueueSave(s: AppSettings) {
+        if (!::appContext.isInitialized) return
+        pendingSaves.trySend(s)
+    }
+
+    /** Ensures any queued async write completes before a BroadcastReceiver or test finishes. */
+    fun flushPendingSaves(timeoutMs: Long = 2000L) {
+        if (!::appContext.isInitialized) return
+        val latch = CountDownLatch(1)
+        saveScope.launch {
+            writeAtomically(_settings.value)
+            latch.countDown()
+        }
+        runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+    }
+
+    private fun writeAtomically(s: AppSettings) {
         if (!::appContext.isInitialized) return
         runCatching {
             val f = settingsFile()
             val tmp = File(f.parentFile, "${f.name}.tmp")
-            tmp.writeText(json.encodeToString(s))
+            tmp.writeText(storageJson.encodeToString(s))
             tmp.renameTo(f)
         }
     }
@@ -95,17 +137,17 @@ object SettingsRepository {
             pendingAlerts = emptyList(),
             allowedCars = cur.allowedCars.map { it.copy(imagePath = "") },
         )
-        val serializer = if (compact) Json { ignoreUnknownKeys = true; encodeDefaults = false } else json
+        val serializer = if (compact) Json { ignoreUnknownKeys = true; encodeDefaults = false } else exportJson
         return serializer.encodeToString(portable)
     }
 
     fun importConfigJson(raw: String): Result<Int> = runCatching {
-        val root = json.parseToJsonElement(raw.trim()).jsonObject
+        val root = storageJson.parseToJsonElement(raw.trim()).jsonObject
         withCameraPasswords(settings.value.sites, root)?.let { sites ->
             update { it.copy(sites = sites) }
             return@runCatching sites.size
         }
-        val parsed = migrateSettings(json.decodeFromJsonElement<AppSettings>(xgViewToFrigView(root)))
+        val parsed = migrateSettings(storageJson.decodeFromJsonElement<AppSettings>(xgViewToFrigView(root)))
         if (parsed.sites.none { it.hasAnyUrl() }) error("No Frigate servers in config")
         update { cur ->
             cur.copy(

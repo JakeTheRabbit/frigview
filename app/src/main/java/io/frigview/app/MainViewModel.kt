@@ -9,6 +9,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +33,12 @@ data class FullScreenTarget(
     val siteId: String,
     val camera: String,
     val talk: Boolean = false,
+)
+
+data class ToastMessage(
+    val text: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -60,8 +68,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _fullScreenTarget = MutableStateFlow<FullScreenTarget?>(null)
     val fullScreenTarget: StateFlow<FullScreenTarget?> = _fullScreenTarget.asStateFlow()
 
-    private val _toast = MutableStateFlow<String?>(null)
-    val toast: StateFlow<String?> = _toast.asStateFlow()
+    private val _toast = MutableStateFlow<ToastMessage?>(null)
+    val toast: StateFlow<ToastMessage?> = _toast.asStateFlow()
 
     private val _siteStats = MutableStateFlow<Map<String, FrigateStats>>(emptyMap())
     val siteStats: StateFlow<Map<String, FrigateStats>> = _siteStats.asStateFlow()
@@ -70,8 +78,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _cameraFeatures = MutableStateFlow<Map<String, Map<String, Boolean>>>(emptyMap())
     val cameraFeatures: StateFlow<Map<String, Map<String, Boolean>>> = _cameraFeatures.asStateFlow()
 
+    private val _inForeground = MutableStateFlow(true)
+    private val _activeTab = MutableStateFlow(0)
     private val activitySockets = mutableMapOf<String, WebSocket>()
+    private val socketBackoffs = mutableMapOf<String, AdaptiveBackoff>()
+    private val eventDebounceJobs = mutableMapOf<String, Job>()
+    private var lastDismissedAlert: PendingAlert? = null
     private var connectJob: Job? = null
+    private var toastJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
@@ -79,18 +93,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAllSites(reconnect = false)
         connectActivitySockets()
 
+        // Lifecycle-aware HA polling: ZERO network calls when backgrounded or on Review/Settings tabs!
         viewModelScope.launch {
             while (isActive) {
-                pollHaForSite(settings.value.activeSite().id)
-                delay(3000)
+                if (_inForeground.value && _activeTab.value in setOf(0, 1)) {
+                    pollHaForSite(settings.value.activeSite().id)
+                    delay(5000)
+                } else {
+                    delay(2000)
+                }
             }
         }
+        // Push-driven events come via WebSocket onEvent; this is only a gentle 45s foreground safety sync.
         viewModelScope.launch {
             while (isActive) {
-                refreshEventsForSite(settings.value.activeSite().id)
-                delay(8000)
+                if (_inForeground.value) {
+                    refreshEventsForSite(settings.value.activeSite().id)
+                    delay(45_000)
+                } else {
+                    delay(3000)
+                }
             }
         }
+    }
+
+    fun setForeground(inForeground: Boolean) {
+        val was = _inForeground.value
+        _inForeground.value = inForeground
+        if (inForeground && !was) {
+            connectActivitySockets()
+            val id = settings.value.activeSite().id
+            viewModelScope.launch {
+                refreshSite(id)
+                pollHaForSite(id)
+            }
+        } else if (!inForeground && was) {
+            // Drop UI WebSockets when backgrounded (AlertMonitorService maintains its own if alerts are on).
+            connectJob?.cancel()
+            activitySockets.values.forEach { it.close(1000, "background") }
+            activitySockets.clear()
+            SettingsRepository.flushPendingSaves(500L)
+        }
+    }
+
+    fun setActiveTab(tab: Int) {
+        _activeTab.value = tab
     }
 
     private fun registerNetworkWatcher() {
@@ -102,10 +149,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val known = network == alreadyOn
                 alreadyOn = null
                 if (known) return
+                FrigateApi.clearResolvedHosts()
+                HomeAssistantApi.clearResolvedHosts()
                 viewModelScope.launch {
                     delay(800)
-                    refreshAllSites()
-                    connectActivitySockets()
+                    if (_inForeground.value) {
+                        refreshAllSites()
+                        connectActivitySockets()
+                    }
                 }
             }
         }
@@ -124,7 +175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun connectSocket(site: SiteConfig) {
-        if (!site.hasAnyUrl()) return
+        if (!site.hasAnyUrl() || !_inForeground.value) return
         FrigateApi.resolveActiveBase(site)
         FrigateApi.ensureLogin(site)
         var mine: WebSocket? = null
@@ -132,19 +183,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             site = site,
             onActivity = { map -> _activeMotion.update { it + (site.id to map) } },
             onFeature = { cam, feature, on -> setFeature(site.id, cam, feature, on) },
+            onEvent = {
+                if (eventDebounceJobs[site.id]?.isActive != true) {
+                    eventDebounceJobs[site.id] = viewModelScope.launch {
+                        delay(1200)
+                        refreshEventsForSite(site.id)
+                    }
+                }
+            },
             onClosed = {
                 viewModelScope.launch {
-                    // Skip sockets that were replaced on purpose.
-                    if (mine == null || activitySockets[site.id] !== mine) return@launch
+                    // Skip sockets that were replaced on purpose or while app is backgrounded.
+                    if (mine == null || activitySockets[site.id] !== mine || !_inForeground.value) return@launch
                     activitySockets.remove(site.id)
                     _activeMotion.update { it - site.id }
-                    delay(5000)
+                    val waitMs = socketBackoffs.getOrPut(site.id) { AdaptiveBackoff(5_000L, 60_000L) }.nextDelayMs()
+                    delay(waitMs)
                     val current = settings.value.siteById(site.id)
-                    if (current != null && site.id !in activitySockets) connectSocket(current)
+                    if (current != null && _inForeground.value && site.id !in activitySockets) connectSocket(current)
                 }
             },
         )
-        if (mine != null) activitySockets[site.id] = mine
+        if (mine != null) {
+            activitySockets[site.id] = mine
+            socketBackoffs[site.id]?.reset()
+        }
     }
 
     private fun setFeature(siteId: String, camera: String, feature: String, on: Boolean) {
@@ -162,12 +225,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 
-    fun showToast(msg: String) {
-        _toast.value = msg
-        viewModelScope.launch {
-            delay(2800)
-            if (_toast.value == msg) _toast.value = null
+    fun showToast(msg: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        val item = ToastMessage(msg, actionLabel, onAction)
+        _toast.value = item
+        toastJob?.cancel()
+        toastJob = viewModelScope.launch {
+            delay(if (actionLabel != null) 4200L else 2800L)
+            if (_toast.value == item) _toast.value = null
         }
+    }
+
+    fun clearToast() {
+        toastJob?.cancel()
+        _toast.value = null
+    }
+
+    fun toggleEcoMode() {
+        val next = !settings.value.ecoMode
+        SettingsRepository.update { it.copy(ecoMode = next) }
+        if (next) LivePlayers.stopAll()
+        showToast(if (next) "Eco mode ON — low battery snapshots (auto-live on motion)" else "Live video mode ON")
     }
 
     fun switchSite(siteId: String) {
@@ -253,21 +330,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAllSites(reconnect: Boolean = true) {
         if (reconnect) _reconnectEpoch.value += 1
         viewModelScope.launch {
-            for (site in settings.value.sites) {
-                refreshSite(site.id)
-                pollHaForSite(site.id)
+            coroutineScope {
+                for (site in settings.value.sites) {
+                    launch { refreshSite(site.id) }
+                    launch { pollHaForSite(site.id) }
+                }
             }
         }
     }
 
-    private suspend fun refreshSite(siteId: String) {
+    private suspend fun refreshSite(siteId: String) = coroutineScope {
         val cfg = SettingsRepository.siteConfig(siteId)
         if (!cfg.hasAnyUrl()) {
             _siteOnline.value = _siteOnline.value - siteId
-            return
+            return@coroutineScope
         }
         FrigateApi.resolveActiveBase(cfg)
-        val cams = FrigateApi.fetchCameras(cfg)
+        val camsDef = async { FrigateApi.fetchCameras(cfg) }
+        val eventsDef = async { FrigateApi.fetchRecentEvents(cfg, limit = 30) }
+        val statsDef = async { FrigateApi.fetchStats(cfg) }
+
+        val cams = camsDef.await()
         _siteOnline.value = _siteOnline.value + (siteId to cams.isNotEmpty())
         if (cams.isNotEmpty()) {
             _cameras.value = _cameras.value + (siteId to cams)
@@ -277,8 +360,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cam.features.forEach { (feature, on) -> if (feature !in known) setFeature(siteId, cam.id, feature, on) }
             }
         }
-        refreshEventsForSite(siteId)
-        refreshStats(siteId)
+        val evs = eventsDef.await()
+        if (evs.isNotEmpty()) _events.value = _events.value + (siteId to evs)
+        statsDef.await()?.let { _siteStats.value = _siteStats.value + (siteId to it) }
     }
 
     fun refreshStats(siteId: String) {
@@ -300,23 +384,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun pollHaForSite(siteId: String) {
         val cfg = SettingsRepository.siteConfig(siteId)
         if (!cfg.hasHaConfigured()) return
-        HomeAssistantApi.resolveActiveHaBase(cfg)
-        val alarms = if (cfg.alarmsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.alarmsEntity) else null
-        val flood = if (cfg.floodlightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.floodlightsEntity) else null
-        val indoor = if (cfg.indoorLightsEntity.isNotBlank()) HomeAssistantApi.getBoolean(cfg, cfg.indoorLightsEntity) else null
-        val lock = if (cfg.lockEntity.isNotBlank()) lockStateOf(HomeAssistantApi.getState(cfg, cfg.lockEntity)) else null
-        val panel = if (cfg.alarmPanelEntity.isNotBlank()) HomeAssistantApi.getState(cfg, cfg.alarmPanelEntity) else null
-
-        updateHa(siteId) { cur ->
-            cur.copy(
-                connected = alarms != null || flood != null || indoor != null || lock != null || panel != null,
-                alarmsOn = alarms ?: cur.alarmsOn,
-                floodlightsOn = flood ?: cur.floodlightsOn,
-                indoorLightsOn = indoor ?: cur.indoorLightsOn,
-                lockLocked = lock, // an old answer is not good enough for a door
-                alarmPanelState = panel ?: cur.alarmPanelState,
-            )
-        }
+        val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
+        val next = HomeAssistantApi.fetchSecuritySnapshot(cfg, cur)
+        _haState.update { it + (siteId to next) }
     }
 
     private fun updateHa(siteId: String, change: (HaSecuritySnapshot) -> HaSecuritySnapshot) {
@@ -373,10 +443,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissAlert(id: String) {
+    fun dismissAlert(id: String, offerUndo: Boolean = true) {
+        val removed = settings.value.pendingAlerts.firstOrNull { it.id == id }
         SettingsRepository.update { s -> s.copy(pendingAlerts = s.pendingAlerts.filterNot { it.id == id }) }
         val nm = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(id.hashCode())
+        if (offerUndo && removed != null) {
+            lastDismissedAlert = removed
+            showToast("Alert dismissed", actionLabel = "Undo") { undoLastDismiss() }
+        }
+    }
+
+    fun undoLastDismiss() {
+        val alert = lastDismissedAlert ?: return
+        lastDismissedAlert = null
+        SettingsRepository.update { s -> s.copy(pendingAlerts = restoreAlert(s.pendingAlerts, alert)) }
+        clearToast()
     }
 
     fun dismissAllAlerts(siteId: String? = null) {
@@ -392,7 +474,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val photo = alert.thumbPath?.let(::File)?.takeIf { it.exists() }?.readBytes()
             saveKnown(alert.siteId, alert.camera, alert.isPerson, alert.boxNorm, photo, label, plate, notifyNextTime, ignoreSpot)
-            dismissAlert(alert.id)
+            dismissAlert(alert.id, offerUndo = false)
             if (!alert.eventId.isNullOrBlank()) {
                 FrigateApi.setEventSubLabel(SettingsRepository.siteConfig(alert.siteId), alert.eventId, label)
             }

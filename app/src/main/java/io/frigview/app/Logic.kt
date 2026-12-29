@@ -448,3 +448,96 @@ fun lockStateOf(haState: String?): Boolean? = when (haState) {
     "unlocked" -> false
     else -> null
 }
+
+// ---------------------------------------------------------------- Performance, Battery & Eco Engine
+
+/**
+ * Bounded exponential backoff for unreachable servers/sockets so the phone radio can sleep
+ * instead of hammering offline hosts every few seconds.
+ */
+class AdaptiveBackoff(
+    private val initialMs: Long = 10_000L,
+    private val maxMs: Long = 60_000L,
+) {
+    private var currentMs = initialMs
+
+    @Synchronized
+    fun nextDelayMs(): Long {
+        val delay = currentMs
+        currentMs = (currentMs * 2L).coerceAtMost(maxMs)
+        return delay
+    }
+
+    @Synchronized
+    fun reset() {
+        currentMs = initialMs
+    }
+}
+
+/** Lightweight TTL cache for LAN/External host probes so we don't fire /api/version on every poll. */
+class TtlCache<K, V>(
+    private val ttlMs: Long,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private data class Entry<V>(val value: V, val expiresAtMs: Long)
+    private val map = java.util.concurrent.ConcurrentHashMap<K, Entry<V>>()
+
+    fun getIfFresh(key: K): V? {
+        val e = map[key] ?: return null
+        return if (nowMs() < e.expiresAtMs) e.value else null
+    }
+
+    fun getEvenStale(key: K): V? = map[key]?.value
+
+    fun put(key: K, value: V) {
+        map[key] = Entry(value, nowMs() + ttlMs)
+    }
+
+    fun remove(key: K) {
+        map.remove(key)
+    }
+
+    fun clear() {
+        map.clear()
+    }
+}
+
+/**
+ * Fast, thread-safe, allocation-minimal clock formatter for the 120fps VerticalScrubTimeline ruler.
+ * Avoids SimpleDateFormat + Date object churn inside Canvas.draw().
+ */
+fun formatRulerClock(epochMs: Long, includeSeconds: Boolean, tzOffsetMs: Int): String {
+    val localSec = Math.floorDiv(epochMs + tzOffsetMs, 1000L)
+    val secOfDay = Math.floorMod(localSec, 86_400L).toInt()
+    val hour = secOfDay / 3600
+    val minute = (secOfDay % 3600) / 60
+    val second = secOfDay % 60
+    val len = if (includeSeconds) 8 else 5
+    val chars = CharArray(len)
+    chars[0] = ('0'.code + hour / 10).toChar()
+    chars[1] = ('0'.code + hour % 10).toChar()
+    chars[2] = ':'
+    chars[3] = ('0'.code + minute / 10).toChar()
+    chars[4] = ('0'.code + minute % 10).toChar()
+    if (includeSeconds) {
+        chars[5] = ':'
+        chars[6] = ('0'.code + second / 10).toChar()
+        chars[7] = ('0'.code + second % 10).toChar()
+    }
+    return String(chars)
+}
+
+/**
+ * Decides whether a camera tile should allocate a hardware video decoder right now or stay in
+ * ultra-low-power Snapshot Eco mode (~10x less battery & data).
+ */
+fun shouldStreamLive(ecoMode: Boolean, hasMotion: Boolean, userPinned: Boolean = false): Boolean =
+    !ecoMode || hasMotion || userPinned
+
+/** Filters unread alerts strictly to the active Frigate site/profile. */
+fun filterAlertsForSite(alerts: List<PendingAlert>, siteId: String): List<PendingAlert> =
+    alerts.filter { it.siteId == siteId }
+
+/** Restores a recently swiped-away alert in chronological order (newest first) without duplicates. */
+fun restoreAlert(alerts: List<PendingAlert>, restored: PendingAlert): List<PendingAlert> =
+    (alerts.filterNot { it.id == restored.id } + restored).sortedByDescending { it.timestampSec }

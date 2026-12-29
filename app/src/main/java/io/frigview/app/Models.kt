@@ -173,6 +173,7 @@ data class AppSettings(
     val activeSiteId: String = "primary",
     val gridColumns: Int = 2,
     val autoBringActiveToTop: Boolean = true,
+    val ecoMode: Boolean = false,
     val securityMode: SecurityMode = SecurityMode.DAY,
     val notifPrefs: NotificationPrefs = NotificationPrefs(),
     val allowedPlates: List<AllowedPlate> = emptyList(),

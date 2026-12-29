@@ -53,6 +53,7 @@ class AlertActionReceiver : BroadcastReceiver() {
                     }
                 }
             } finally {
+                SettingsRepository.flushPendingSaves()
                 pending.finish()
             }
         }

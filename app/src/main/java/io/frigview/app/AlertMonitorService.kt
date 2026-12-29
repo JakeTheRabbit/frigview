@@ -18,12 +18,17 @@ import kotlinx.coroutines.*
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Calendar
+import java.util.concurrent.ConcurrentHashMap
+import okhttp3.WebSocket
 
 class AlertMonitorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seen = SeenEvents()
     private val alerted = mutableSetOf<String>()
     private var pollJob: Job? = null
+    private val monitorSockets = ConcurrentHashMap<String, WebSocket>()
+    private val siteBackoffs = ConcurrentHashMap<String, AdaptiveBackoff>()
+    private val pendingChecks = ConcurrentHashMap<String, Job>()
     private val bootEpochSec = System.currentTimeMillis() / 1000.0
 
     override fun onCreate() {
@@ -34,28 +39,107 @@ class AlertMonitorService : Service() {
             seen.markJudged(key)
             alerted.add(key)
         }
+        pruneOldThumbs()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_MONITOR_ID, buildMonitorNotification())
-        if (pollJob?.isActive != true) pollJob = scope.launch { pollLoop() }
+        if (pollJob?.isActive != true) pollJob = scope.launch { monitorLoop() }
         if (intent?.action == ACTION_SEND_AGAIN) scope.launch { sendAgain() }
         return START_STICKY
     }
 
-    private suspend fun pollLoop() {
+    private fun pruneOldThumbs() {
+        scope.launch {
+            val cutoff = System.currentTimeMillis() - 7L * 86_400_000L
+            runCatching {
+                SettingsRepository.alertThumbsDir().listFiles()?.forEach { f ->
+                    if (f.lastModified() < cutoff) f.delete()
+                }
+            }
+        }
+    }
+
+    /**
+     * Event-driven WebSocket monitor: keeps 1 lightweight /ws per monitored site for instant
+     * sub-second alert delivery with ~12x fewer HTTP radio wakeups than 5s polling.
+     * Falls back to bounded exponential backoff only for unreachable/offline sites.
+     */
+    private suspend fun monitorLoop() {
         while (currentCoroutineContext().isActive) {
             val s = SettingsRepository.settings.value
             val prefs = s.notifPrefs
-            if (prefs.enabled && shouldMonitorNow(s)) {
+            val activeIds = if (prefs.enabled && shouldMonitorNow(s)) {
+                s.sites.filter { it.notificationsEnabled && it.hasAnyUrl() }.map { it.id }.toSet()
+            } else emptySet()
+
+            // Close sockets for sites no longer monitored or during quiet/snooze windows.
+            monitorSockets.keys.filterNot { it in activeIds }.forEach { id ->
+                monitorSockets.remove(id)?.close(1000, "idle")
+            }
+
+            if (activeIds.isNotEmpty()) {
                 for (site in s.sites) {
-                    if (site.notificationsEnabled && site.hasAnyUrl()) {
-                        FrigateApi.resolveActiveBase(site)
-                        runCatching { checkSite(site, prefs) }.onFailure { if (it is CancellationException) throw it }
+                    if (site.id !in activeIds) continue
+                    ensureMonitorSocket(site)
+                    // Gentle 60s safety reconcile catches anything missed across brief socket drops.
+                    runCatching { checkSite(site, prefs) }.onFailure { if (it is CancellationException) throw it }
+                }
+                val anySocketDown = activeIds.any { !monitorSockets.containsKey(it) }
+                val waitMs = if (!anySocketDown) {
+                    60_000L
+                } else {
+                    prefs.pollIntervalSecs.coerceIn(10, 60) * 1000L
+                }
+                delay(waitMs)
+            } else {
+                // Quiet hours / snoozed / trusted Wi-Fi: sleep cleanly for 30s without touching the radio.
+                delay(30_000L)
+            }
+        }
+    }
+
+    private suspend fun ensureMonitorSocket(site: SiteConfig) {
+        if (monitorSockets.containsKey(site.id)) return
+        FrigateApi.resolveActiveBase(site)
+        FrigateApi.ensureLogin(site)
+        var ws: WebSocket? = null
+        ws = FrigateApi.openLiveSocket(
+            site = site,
+            onActivity = {},
+            onFeature = { _, _, _ -> },
+            onEvent = { triggerSiteCheck(site.id) },
+            registerForPtz = false,
+            onClosed = {
+                if (ws != null) monitorSockets.remove(site.id, ws)
+                val backoff = siteBackoffs.getOrPut(site.id) { AdaptiveBackoff(10_000L, 60_000L) }
+                val wait = backoff.nextDelayMs()
+                scope.launch {
+                    delay(wait)
+                    val cur = SettingsRepository.settings.value
+                    val latestSite = cur.siteById(site.id)
+                    if (latestSite != null && cur.notifPrefs.enabled && latestSite.notificationsEnabled && shouldMonitorNow(cur)) {
+                        ensureMonitorSocket(latestSite)
                     }
                 }
+            },
+        )
+        if (ws != null) {
+            monitorSockets[site.id] = ws
+            siteBackoffs[site.id]?.reset()
+        }
+    }
+
+    private fun triggerSiteCheck(siteId: String) {
+        // Coalesce bursty WS event updates within 450ms into a single fast /api/events check.
+        if (pendingChecks[siteId]?.isActive == true) return
+        pendingChecks[siteId] = scope.launch {
+            delay(450)
+            val s = SettingsRepository.settings.value
+            val site = s.siteById(siteId) ?: return@launch
+            if (s.notifPrefs.enabled && site.notificationsEnabled && shouldMonitorNow(s)) {
+                runCatching { checkSite(site, s.notifPrefs) }
             }
-            delay(prefs.pollIntervalSecs.coerceIn(3, 60) * 1000L)
         }
     }
 
@@ -327,6 +411,8 @@ class AlertMonitorService : Service() {
     }
 
     override fun onDestroy() {
+        monitorSockets.values.forEach { it.close(1000, "destroyed") }
+        monitorSockets.clear()
         scope.cancel()
         super.onDestroy()
     }

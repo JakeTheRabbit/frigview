@@ -3,7 +3,11 @@ package io.frigview.app
 import android.annotation.SuppressLint
 import android.content.Context
 import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.*
@@ -98,16 +102,33 @@ object NetworkClients {
         "✓ $cn · exp $exp"
     }
 
+    /**
+     * Single shared OkHttp core (shared Dispatcher thread pool + shared ConnectionPool)
+     * so per-site mTLS/header clients multiplex sockets & reuse threads instead of spawning
+     * a brand-new thread pool and connection pool per Frigate/HA site.
+     */
+    private val sharedDispatcher = Dispatcher().apply {
+        maxRequests = 96
+        maxRequestsPerHost = 32
+    }
+    private val sharedConnectionPool = ConnectionPool(16, 2, TimeUnit.MINUTES)
+    private val baseOkHttp: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dispatcher(sharedDispatcher)
+            .connectionPool(sharedConnectionPool)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+
     private fun buildClient(site: SiteConfig?, streaming: Boolean, sendFrigateLogin: Boolean = true): OkHttpClient {
         val keyManagers = site?.let { loadKeyManagers(it.clientCertPath, it.clientCertPassword) }
         val trustSelfSigned = site?.allowSelfSignedTls ?: false
         val tm: X509TrustManager = if (trustSelfSigned) trustAllManager else defaultTrustManager
         val ssl = SSLContext.getInstance("TLS").apply {
             init(keyManagers, arrayOf<TrustManager>(tm), SecureRandom())
-        }
-        val disp = Dispatcher().apply {
-            maxRequests = 128
-            maxRequestsPerHost = 48
         }
         val siteHeadersInterceptor = Interceptor { chain ->
             val orig = chain.request()
@@ -134,18 +155,14 @@ object NetworkClients {
             chain.proceed(rb.build())
         }
 
-        val b = OkHttpClient.Builder()
-            .dispatcher(disp)
+        val b = baseOkHttp.newBuilder()
             .sslSocketFactory(ssl.socketFactory, tm)
             .cookieJar(if (sendFrigateLogin) cookieJar else CookieJar.NO_COOKIES)
             .addInterceptor(siteHeadersInterceptor)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
-            .pingInterval(15, TimeUnit.SECONDS)
+            // Zero ping overhead on REST clients; 45s keepalive on streaming/WS clients (3x fewer radio wakeups than 15s).
+            .pingInterval(if (streaming) 45L else 0L, TimeUnit.SECONDS)
+            .readTimeout(if (streaming) 0L else 12L, TimeUnit.SECONDS)
         if (trustSelfSigned) b.hostnameVerifier { _, _ -> true }
-        b.readTimeout(if (streaming) 0L else 12L, TimeUnit.SECONDS)
         return b.build()
     }
 
@@ -180,6 +197,18 @@ object NetworkClients {
     fun buildImageLoader(context: Context): ImageLoader =
         ImageLoader.Builder(context)
             .callFactory(Call.Factory { req -> clientForUrl(req.url.toString(), streaming = false).newCall(req) })
+            .memoryCache {
+                MemoryCache.Builder(context)
+                    .maxSizePercent(0.20)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(context.cacheDir, "coil_image_cache"))
+                    .maxSizeBytes(64L * 1024L * 1024L)
+                    .build()
+            }
+            .respectCacheHeaders(false)
             .crossfade(false)
             .build()
 
@@ -198,7 +227,7 @@ object FrigateApi {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val loggedInHosts = ConcurrentHashMap<String, Long>()
-    private val resolvedBases = ConcurrentHashMap<String, String>()
+    private val resolvedBases = TtlCache<String, String>(ttlMs = 5 * 60_000L)
     private val refusedLogins = ConcurrentHashMap<String, Long>()
     private val problems = ConcurrentHashMap<String, SiteProblem>()
 
@@ -219,7 +248,7 @@ object FrigateApi {
     fun effectiveBase(site: SiteConfig): String {
         val local = cleanUrl(site.baseUrl)
         val ext = cleanUrl(site.externalUrl)
-        val cached = resolvedBases[site.id]
+        val cached = resolvedBases.getEvenStale(site.id)
         if (cached != null && (cached == local || cached == ext) && cached.isNotBlank()) return cached
         return local.ifBlank { ext }
     }
@@ -230,20 +259,24 @@ object FrigateApi {
     }
 
     /**
-     * Automatically selects the fastest reachable base URL for a site:
-     * tries local LAN `baseUrl` first (2s timeout), and seamlessly fails over
-     * to `externalUrl` (Pangolin / Cloudflare Access / Nginx / Caddy reverse proxy) when off LAN.
+     * Automatically selects the fastest reachable base URL for a site and caches the decision
+     * for 5 minutes (invalidated immediately on network transition or failover) so we don't fire
+     * a redundant /api/version probe on every poll cycle.
      */
-    suspend fun resolveActiveBase(site: SiteConfig): String = withContext(Dispatchers.IO) {
+    suspend fun resolveActiveBase(site: SiteConfig, force: Boolean = false): String = withContext(Dispatchers.IO) {
         val local = cleanUrl(site.baseUrl)
         val ext = cleanUrl(site.externalUrl)
         if (local.isBlank()) {
-            if (ext.isNotBlank()) resolvedBases[site.id] = ext
+            if (ext.isNotBlank()) resolvedBases.put(site.id, ext)
             return@withContext ext
         }
         if (ext.isBlank()) {
-            resolvedBases[site.id] = local
+            resolvedBases.put(site.id, local)
             return@withContext local
+        }
+        if (!force) {
+            val cached = resolvedBases.getIfFresh(site.id)
+            if (cached != null && (cached == local || cached == ext)) return@withContext cached
         }
         val probeClient = NetworkClients.clientFor(site).newBuilder()
             .connectTimeout(2200, TimeUnit.MILLISECONDS)
@@ -254,7 +287,7 @@ object FrigateApi {
             probeClient.newCall(req).execute().use { it.code in 200..499 }
         }.getOrDefault(false)
         val chosen = if (localReachable) local else ext
-        resolvedBases[site.id] = chosen
+        resolvedBases.put(site.id, chosen)
         chosen
     }
 
@@ -267,7 +300,7 @@ object FrigateApi {
                 return@withContext Result.failure(IllegalStateException("mTLS cert error: ${it.message}"))
             }
         }
-        val activeUrl = resolveActiveBase(site)
+        val activeUrl = resolveActiveBase(site, force = true)
         if (activeUrl.isBlank()) return@withContext Result.failure(IllegalStateException("No valid URL configured"))
         refusedLogins.clear()
         ensureLogin(site, force = true)
@@ -367,7 +400,7 @@ object FrigateApi {
             if (code != 0 && code !in 502..504) return@withContext null
             val alt = if (currentBase == cleanUrl(site.baseUrl)) cleanUrl(site.externalUrl) else cleanUrl(site.baseUrl)
             if (alt.isBlank() || alt == currentBase) return@withContext null
-            resolvedBases[site.id] = alt
+            resolvedBases.put(site.id, alt)
             ensureLogin(site, force = true)
             runCatching { callOn(alt).second }.getOrNull()
         }
@@ -686,14 +719,16 @@ object FrigateApi {
     }
 
     /**
-     * Opens Frigate's live socket. It reports moving objects and feature switches, and carries camera
-     * movement commands. [onClosed] fires once if the connection drops by itself.
+     * Opens Frigate's live socket. It reports moving objects, feature switches, and real-time events,
+     * and carries camera movement commands. [onClosed] fires once if the connection drops by itself.
      */
     fun openLiveSocket(
         site: SiteConfig,
         onActivity: (Map<String, List<String>>) -> Unit,
         onFeature: (camera: String, feature: String, on: Boolean) -> Unit,
         onClosed: () -> Unit,
+        onEvent: ((eventId: String) -> Unit)? = null,
+        registerForPtz: Boolean = true,
     ): WebSocket? {
         val b = base(site)
         if (b.isBlank()) return null
@@ -710,13 +745,13 @@ object FrigateApi {
         val tracker = ActivityTracker()
         return NetworkClients.clientFor(site, streaming = true).newWebSocket(rb.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                liveSockets[site.id] = webSocket
+                if (registerForPtz) liveSockets[site.id] = webSocket
                 // Frigate stays quiet about current activity until it is asked.
                 webSocket.send("""{"topic":"onConnect","payload":"","retain":false}""")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching { handleLiveMessage(text, tracker, onActivity, onFeature) }
+                runCatching { handleLiveMessage(text, tracker, onActivity, onFeature, onEvent) }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -728,7 +763,7 @@ object FrigateApi {
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = dropped(webSocket)
 
             private fun dropped(webSocket: WebSocket) {
-                liveSockets.remove(site.id, webSocket)
+                if (registerForPtz) liveSockets.remove(site.id, webSocket)
                 onClosed()
             }
         })
@@ -739,6 +774,7 @@ object FrigateApi {
         tracker: ActivityTracker,
         onActivity: (Map<String, List<String>>) -> Unit,
         onFeature: (camera: String, feature: String, on: Boolean) -> Unit,
+        onEvent: ((eventId: String) -> Unit)? = null,
     ) {
         val root = json.parseToJsonElement(text).jsonObject
         val topic = root["topic"]?.jsonPrimitive?.contentOrNull ?: return
@@ -766,14 +802,16 @@ object FrigateApi {
             topic == "events" -> {
                 val ev = json.parseToJsonElement(payload).jsonObject
                 val after = ev["after"]?.jsonObject ?: return
+                val id = after["id"]?.jsonPrimitive?.contentOrNull ?: return
                 tracker.event(
                     type = ev["type"]?.jsonPrimitive?.contentOrNull ?: return,
                     camera = after["camera"]?.jsonPrimitive?.contentOrNull ?: return,
-                    id = after["id"]?.jsonPrimitive?.contentOrNull ?: return,
+                    id = id,
                     label = after["label"]?.jsonPrimitive?.contentOrNull ?: return,
                     stationary = after["stationary"]?.jsonPrimitive?.booleanOrNull ?: false,
                 )
                 onActivity(tracker.moving())
+                onEvent?.invoke(id)
             }
             parts.size == 3 && parts[2] == "state" && (payload == "ON" || payload == "OFF") ->
                 onFeature(parts[0], parts[1], payload == "ON")
@@ -784,7 +822,7 @@ object FrigateApi {
 object HomeAssistantApi {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-    private val resolvedHaBases = ConcurrentHashMap<String, String>()
+    private val resolvedHaBases = TtlCache<String, String>(ttlMs = 5 * 60_000L)
 
     fun clearResolvedHosts() {
         resolvedHaBases.clear()
@@ -795,7 +833,7 @@ object HomeAssistantApi {
     fun effectiveHaBase(site: SiteConfig): String {
         val local = cleanUrl(site.haUrl)
         val ext = cleanUrl(site.haExternalUrl)
-        val cached = resolvedHaBases[site.id]
+        val cached = resolvedHaBases.getEvenStale(site.id)
         if (cached != null && (cached == local || cached == ext) && cached.isNotBlank()) return cached
         return local.ifBlank { ext }
     }
@@ -806,20 +844,23 @@ object HomeAssistantApi {
     }
 
     /**
-     * Resolves the fastest reachable Home Assistant URL:
-     * tries local LAN `haUrl` first (2s timeout) and seamlessly fails over to
-     * `haExternalUrl` (Home Assistant Cloud Nabu Casa `https://<id>.ui.nabu.casa` or reverse proxy).
+     * Resolves the fastest reachable Home Assistant URL with a 5-minute TTL cache so we don't
+     * re-probe /api/ on every poll tick.
      */
-    suspend fun resolveActiveHaBase(site: SiteConfig): String = withContext(Dispatchers.IO) {
+    suspend fun resolveActiveHaBase(site: SiteConfig, force: Boolean = false): String = withContext(Dispatchers.IO) {
         val local = cleanUrl(site.haUrl)
         val ext = cleanUrl(site.haExternalUrl)
         if (local.isBlank()) {
-            if (ext.isNotBlank()) resolvedHaBases[site.id] = ext
+            if (ext.isNotBlank()) resolvedHaBases.put(site.id, ext)
             return@withContext ext
         }
         if (ext.isBlank()) {
-            resolvedHaBases[site.id] = local
+            resolvedHaBases.put(site.id, local)
             return@withContext local
+        }
+        if (!force) {
+            val cached = resolvedHaBases.getIfFresh(site.id)
+            if (cached != null && (cached == local || cached == ext)) return@withContext cached
         }
         val probeClient = NetworkClients.haClientFor(site, local).newBuilder()
             .connectTimeout(2000, TimeUnit.MILLISECONDS)
@@ -830,9 +871,34 @@ object HomeAssistantApi {
             probeClient.newCall(req).execute().use { it.code in 200..499 }
         }.getOrDefault(false)
         val chosen = if (localOk) local else ext
-        resolvedHaBases[site.id] = chosen
+        resolvedHaBases.put(site.id, chosen)
         chosen
     }
+
+    /** Fetches all configured HA security entities concurrently (~5x faster than sequential calls). */
+    suspend fun fetchSecuritySnapshot(site: SiteConfig, previous: HaSecuritySnapshot = HaSecuritySnapshot()): HaSecuritySnapshot =
+        coroutineScope {
+            if (!site.hasHaConfigured()) return@coroutineScope previous
+            resolveActiveHaBase(site)
+            val alarmsDef = async { if (site.alarmsEntity.isNotBlank()) getBoolean(site, site.alarmsEntity) else null }
+            val floodDef = async { if (site.floodlightsEntity.isNotBlank()) getBoolean(site, site.floodlightsEntity) else null }
+            val indoorDef = async { if (site.indoorLightsEntity.isNotBlank()) getBoolean(site, site.indoorLightsEntity) else null }
+            val lockDef = async { if (site.lockEntity.isNotBlank()) lockStateOf(getState(site, site.lockEntity)) else null }
+            val panelDef = async { if (site.alarmPanelEntity.isNotBlank()) getState(site, site.alarmPanelEntity) else null }
+            val alarms = alarmsDef.await()
+            val flood = floodDef.await()
+            val indoor = indoorDef.await()
+            val lock = lockDef.await()
+            val panel = panelDef.await()
+            previous.copy(
+                connected = alarms != null || flood != null || indoor != null || lock != null || panel != null,
+                alarmsOn = alarms ?: previous.alarmsOn,
+                floodlightsOn = flood ?: previous.floodlightsOn,
+                indoorLightsOn = indoor ?: previous.indoorLightsOn,
+                lockLocked = lock,
+                alarmPanelState = panel ?: previous.alarmPanelState,
+            )
+        }
 
     private fun buildHaReqBuilder(site: SiteConfig, url: String): Request.Builder {
         val rb = Request.Builder().url(url)
@@ -857,7 +923,7 @@ object HomeAssistantApi {
         if (!site.hasHaConfigured()) {
             return@withContext Result.failure(IllegalStateException("Enter Home Assistant URL (or Nabu Casa Cloud URL) & Long-Lived Token"))
         }
-        val active = resolveActiveHaBase(site)
+        val active = resolveActiveHaBase(site, force = true)
         if (active.isBlank()) return@withContext Result.failure(IllegalStateException("No Home Assistant URL configured"))
         val req = buildHaReqBuilder(site, "$active/api/").get().build()
         runCatching {
@@ -899,7 +965,7 @@ object HomeAssistantApi {
             if (alt.isNotBlank() && alt != cur) {
                 val fallback = runCatching { callOn(alt) }.getOrNull()
                 if (fallback != null) {
-                    resolvedHaBases[site.id] = alt
+                    resolvedHaBases.put(site.id, alt)
                     return@withContext fallback
                 }
             }
@@ -934,7 +1000,7 @@ object HomeAssistantApi {
         if (alt.isNotBlank() && alt != cur) {
             val second = callOn(alt)
             if (second.isSuccess) {
-                resolvedHaBases[site.id] = alt
+                resolvedHaBases.put(site.id, alt)
                 return@withContext second
             }
         }

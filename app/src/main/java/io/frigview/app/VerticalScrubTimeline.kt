@@ -34,9 +34,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -52,9 +50,6 @@ val VERTICAL_ZOOM_SPANS_MS = listOf(
     15_000L to "15s",
     5_000L to "5s",
 )
-
-private val rulerTimeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-private val rulerSecFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
 /**
  * Authentic UniFi Protect-style Vertical Scrolling Timeline (styled in shadcn Dark Zinc):
@@ -128,6 +123,7 @@ fun VerticalScrubTimeline(
             typeface = android.graphics.Typeface.SANS_SERIF
         }
     }
+    val tzOffsetMs = remember(currentEpochMs / 3_600_000L) { TimeZone.getDefault().getOffset(currentEpochMs) }
 
     Box(
         modifier = modifier
@@ -218,11 +214,7 @@ fun VerticalScrubTimeline(
                         strokeWidth = if (isMajor) 1.5f else 1f,
                     )
                     if (isMajor) {
-                        val label = if (viewSpanMs <= 60_000L) {
-                            rulerSecFmt.format(Date(tMinor))
-                        } else {
-                            rulerTimeFmt.format(Date(tMinor))
-                        }
+                        val label = formatRulerClock(tMinor, includeSeconds = viewSpanMs <= 60_000L, tzOffsetMs = tzOffsetMs)
                         drawContext.canvas.nativeCanvas.drawText(
                             label,
                             18.dp.toPx(),
