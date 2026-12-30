@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FrigView: free Android viewer for your own Frigate server</title>
-<meta name="description" content="See the cameras on your own Frigate server, drag back through a whole day of recordings, and get told when someone turns up. Free and open source, for Android 9 and newer.">
+<meta name="description" content="Scrub back through a recording while the live picture plays beside it, and work your doors, lights and siren without leaving the cameras. A free, open-source Android app for your own Frigate server.">
 <link rel="canonical" href="https://jaketherabbit.github.io/frigview/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://jaketherabbit.github.io/frigview/">
 <meta property="og:title" content="FrigView">
-<meta property="og:description" content="Free Android viewer for the cameras on your own Frigate server. Live video, a day of recordings under your thumb, and alerts.">
+<meta property="og:description" content="Scrub back through a recording while the live picture plays beside it, and work your doors, lights and siren without leaving the cameras. A free, open-source Android app for your own Frigate server.">
 <meta property="og:image" content="https://jaketherabbit.github.io/frigview/media/social-preview.png">
 <meta property="og:image:alt" content="FrigView's live, look back and review screens">
 <meta name="twitter:card" content="summary_large_image">
@@ -73,6 +73,7 @@ header.bar .wrap { display: flex; align-items: center; height: 64px; border-bott
 .pill:hover { background: var(--accent-hover); }
 .pill.ghost { background: var(--surface); color: var(--ink); box-shadow: inset 0 0 0 1px var(--keyline); }
 .pill.ghost:hover { background: var(--soft); }
+.hero .drawn { font-size: 14.5px; margin: 20px auto 0; }
 .hero small { display: block; margin-top: 18px; color: var(--muted); font-size: 14.5px; }
 
 /* Pictures of the app. The drawings have black corners, which the radius cuts off. */
@@ -100,6 +101,17 @@ header.bar .wrap { display: flex; align-items: center; height: 64px; border-bott
 .feat:nth-of-type(even) .clip { background: var(--card2); }
 .clip .phone { width: 330px; max-width: 100%; flex: none; }
 
+/* Drawn notifications */
+.clip.notes { align-items: center; height: auto; min-height: 460px; padding: 40px 24px; }
+.notes > div { width: 100%; max-width: 400px; display: grid; gap: 16px; }
+.alert { background: #1b2230; color: #eef4fa; border-radius: 24px; padding: 18px 20px; box-shadow: 0 24px 50px -24px var(--lift); }
+.alert .app { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: #9dabbd; margin-bottom: 8px; }
+.alert .app img { width: 20px; height: 20px; border-radius: 5px; }
+.alert b { display: block; font-weight: 500; }
+.alert span { color: #9dabbd; font-size: 15.5px; }
+.alert .acts { display: flex; gap: 22px; margin-top: 12px; }
+.alert i { font-style: normal; font-size: 15px; font-weight: 500; color: #7dd9fd; }
+
 /* Browser or app */
 .versus { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
 .versus th, .versus td { text-align: left; vertical-align: top; padding: 22px 28px; border-top: 1px solid var(--line); font-weight: 400; }
@@ -109,6 +121,7 @@ header.bar .wrap { display: flex; align-items: center; height: 64px; border-bott
 .versus tr > :last-child { background: var(--soft); color: var(--ink); }
 .versus thead tr > :last-child { border-radius: 22px 22px 0 0; }
 .versus tbody tr:last-child > :last-child { border-radius: 0 0 22px 22px; }
+.side { text-align: center; font-size: clamp(30px, 3.6vw, 46px); line-height: 1.1; padding: 72px 0 32px; }
 .note { color: var(--muted); font-size: 14.5px; margin: 20px 0 0; }
 .keep { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 0 56px; padding-top: 72px; }
 .keep h3 { font-size: clamp(28px, 3vw, 38px); line-height: 1.12; }
@@ -196,17 +209,18 @@ footer .fine { margin: 40px 0 0; color: var(--muted); font-size: 14px; max-width
 <section class="hero">
   <div class="wrap">
     <h1>Download FrigView for Android.</h1>
-    <p>Frigate's web page works on a phone. FrigView is built for one. See a recording beside the live picture, get alerts without setting up HTTPS, and silence a camera from the notification. Add Home Assistant and your doors, lights and siren sit next to the cameras.</p>
+    <p>Scrub back through a recording while the live picture keeps playing beside it. Open a door, turn on a light or sound the siren without leaving the cameras. FrigView is a phone app for your own Frigate server. Doors, lights and sirens come from your Home Assistant, if you have one.</p>
     <div class="pills" id="pills">
       <a class="pill" data-apk href="https://github.com/JakeTheRabbit/frigview/releases/latest">Download the APK</a>
       <a class="pill ghost" href="#faq">How to install it</a>
     </div>
     <small>Free and open source. No account, no ads. Needs Android 9 or newer and a Frigate server. <span data-ver></span></small>
     <div class="stage">
-      <img class="phone" src="media/alerts-inbox.webp" width="454" height="934" alt="Review screen: a list of alerts, one being swiped away">
+      <img class="phone" src="media/security-ha.webp" width="454" height="934" alt="Home screen: outdoor cameras above buttons for doors, sirens and lights">
+      <img class="phone" src="media/split-scrub.webp" width="454" height="934" alt="Look back screen: recorded and live video side by side above a timeline of the day">
       <img class="phone" src="media/live-wall.webp" width="454" height="934" alt="Live screen: six cameras, with a person at the front door outlined in red">
-      <img class="phone" src="media/split-scrub.webp" width="454" height="934" alt="Look back screen: recorded and live video above a timeline of the day">
     </div>
+    <p class="note drawn">The pictures on this page are drawings of the app, and the camera scenes in them are made up.</p>
   </div>
 </section>
 
@@ -214,25 +228,69 @@ footer .fine { margin: 40px 0 0; color: var(--muted); font-size: 14px; max-width
   <div class="wrap">
     <div class="intro">
       <h2>Why not just use the browser?</h2>
-      <p>You can. Frigate's own page installs to your home screen, sends alerts and only streams when something moves. If that covers it, you don't need FrigView. This is what changes on a phone when you add it.</p>
+      <p>FrigView started with watching the cameras on a phone. Doing anything about what you saw meant leaving them to open Home Assistant. Looking back was fiddly, and it meant losing sight of what was happening now. Home and work were two separate pages.</p>
     </div>
+
+    <div class="feat">
+      <div>
+        <div class="tag"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg><span class="chip">Look back</span></div>
+        <h3>Look back without looking away.</h3>
+        <p>The recording and the live picture sit side by side. Scrub back to see who came up the drive, and you'll still see them if they walk back into view.</p>
+        <p>Drag anywhere on the timeline with one thumb. The picture follows using the recording itself, not a small preview. Zoom out to 24 hours or in to 5 seconds, and double-tap either picture to make it fill the space.</p>
+        <p>Mark where a clip starts and ends, then save or share it. Switch cameras and you stay at the same moment.</p>
+        <p class="need">Jumps of more than an hour or two load when you let go.</p>
+      </div>
+      <div class="clip"><img class="phone" loading="lazy" src="media/split-scrub.webp" width="454" height="934" alt="A vertical timeline with people, cars and parcels marked on it, and buttons to save a 43 second clip"></div>
+    </div>
+
+    <div class="feat">
+      <div>
+        <div class="tag"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 9-8 9 8M5 9.5V21h14V9.5M10 21v-6h4v6"/></svg><span class="chip">Home</span></div>
+        <h3>See it, then do something about it.</h3>
+        <p>Talk, light and siren buttons sit under each camera. Two doors, every siren and every floodlight stay at the bottom. The cameras stay on screen while you use them.</p>
+        <p>Pick the cameras you care about, drag them into order and make each one bigger or smaller. It all fits on one screen without scrolling.</p>
+        <p class="need">Doors, lights and sirens need your own Home Assistant.</p>
+      </div>
+      <div class="clip end"><img class="phone" loading="lazy" src="media/security-ha.webp" width="454" height="934" alt="Four outdoor cameras of different sizes above buttons for two doors, sirens and lights"></div>
+    </div>
+
+    <div class="feat">
+      <div>
+        <div class="tag"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 12 6-5 6 5M4 10.5V20h8v-9.5M14 20h8V4h-8v4M17.5 8h1M17.5 12h1M17.5 16h1"/></svg><span class="chip">Home and work</span></div>
+        <h3>Home and work in one app.</h3>
+        <p>Add a Frigate server for each place and swipe between them. FrigView watches both for alerts, whichever one is on screen, and every alert says where it came from.</p>
+        <p>Turn off alerts from work with one switch and leave home on. Silence one camera for a few hours, or never hear from it at all. Each place keeps its own cameras, logins and Home Assistant.</p>
+        <p class="need">Alert types, night hours and muting on your own Wi-Fi are shared by every place.</p>
+      </div>
+      <div class="clip notes" role="img" aria-label="Two alerts: a person at the front door at home, and an unknown car at the loading bay at work, each with its own buttons">
+        <div aria-hidden="true">
+          <div class="alert"><div class="app"><img src="media/icon.svg" alt="">FrigView</div><b>Person at Front Door</b><span>Home</span><div class="acts"><i>Silence</i><i>Lights on</i><i>Sound alarm</i></div></div>
+          <div class="alert"><div class="app"><img src="media/icon.svg" alt="">FrigView</div><b>Unknown car at Loading Bay</b><span>Work</span><div class="acts"><i>Silence</i></div></div>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="side">On a phone, side by side.</h3>
     <table class="versus" role="table" aria-label="Frigate in the browser compared with FrigView, on a phone">
       <thead role="rowgroup"><tr role="row"><td role="cell"></td><th role="columnheader" scope="col">Frigate in the browser</th><th role="columnheader" scope="col">FrigView</th></tr></thead>
       <tbody role="rowgroup">
+        <tr role="row"><th role="rowheader" scope="row">Scrubbing</th><td role="cell" data-h="Browser">Drag a handle on the timeline. You see a small preview until you let go. Three zoom levels.</td><td role="cell" data-h="FrigView">Drag anywhere on the timeline. You see the recording itself. Ten zoom levels.</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Watching live while you scrub</th><td role="cell" data-h="Browser">No. Live and recordings are separate screens.</td><td role="cell" data-h="FrigView">Yes, side by side.</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Acting on what you see</th><td role="cell" data-h="Browser">Turn the camera or talk through it. For doors, lights and sirens, open Home Assistant.</td><td role="cell" data-h="FrigView">All of it, next to the cameras.*</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Several recordings at once</th><td role="cell" data-h="Browser">Not on a phone.</td><td role="cell" data-h="FrigView">Up to four cameras at the same moment.</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Getting alerts</th><td role="cell" data-h="Browser">Needs HTTPS, a Frigate login, each phone registered, and a restart of Frigate.</td><td role="cell" data-h="FrigView">Switch them on in the app. At home, a plain <code>http://</code> address is enough.</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Answering an alert</th><td role="cell" data-h="Browser">Open it, or mark it as reviewed.</td><td role="cell" data-h="FrigView">Silence that camera for 15 minutes, an hour or 8 hours. Turn on the floodlights or sound the siren.*</td></tr>
-        <tr role="row"><th role="rowheader" scope="row">Checking what happened</th><td role="cell" data-h="Browser">One camera's recording at a time on a phone.</td><td role="cell" data-h="FrigView">The recording beside the live picture, or up to four cameras at the same moment.</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Arranging your cameras</th><td role="cell" data-h="Browser">Drag and resize them on a computer or tablet, but not on a phone.</td><td role="cell" data-h="FrigView">Drag and resize them on the phone.</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Talking through a camera</th><td role="cell" data-h="Browser">Needs HTTPS and WebRTC.</td><td role="cell" data-h="FrigView">Works at home without HTTPS, if the camera has a speaker and supports it.</td></tr>
-        <tr role="row"><th role="rowheader" scope="row">Doors, lights and siren</th><td role="cell" data-h="Browser">Not on the page.</td><td role="cell" data-h="FrigView">Next to the cameras.*</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Leaving the house</th><td role="cell" data-h="Browser">Your home and outside addresses are separate pages, each with its own login.</td><td role="cell" data-h="FrigView">Swaps between the two addresses by itself.</td></tr>
-        <tr role="row"><th role="rowheader" scope="row">More than one Frigate server</th><td role="cell" data-h="Browser">A separate page for each.</td><td role="cell" data-h="FrigView">Swipe from one to the next.</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Home and work</th><td role="cell" data-h="Browser">A separate page for each server.</td><td role="cell" data-h="FrigView">Swipe between them, and switch alerts on or off for each.</td></tr>
       </tbody>
     </table>
     <p class="note">* With your own Home Assistant. Based on Frigate 0.18.4's documentation and source code, and FrigView 2.3.6's source code.</p>
     <div class="keep">
       <h3>When the browser is the better choice.</h3>
       <ul>
+        <li><b>It already does what you need.</b> Frigate's page installs to your home screen, sends alerts and only streams when something moves.</li>
         <li><b>You want alerts while you're out, without a way in to your server.</b> Frigate's alerts go through your browser maker's push service, such as Google's or Mozilla's, so they reach your phone anywhere. FrigView has to reach your server itself, through an outside address or a VPN.</li>
         <li><b>You don't want anything running in the background.</b> FrigView stays connected to watch for alerts, and Android shows a notification the whole time it does.</li>
         <li><b>You're searching old footage or changing settings.</b> Explore, search by description and Frigate's own settings are only on its page.</li>
@@ -247,7 +305,6 @@ footer .fine { margin: 40px 0 0; color: var(--muted); font-size: 14px; max-width
   <div class="wrap">
     <div class="intro">
       <h2>What FrigView does.</h2>
-      <p>The pictures are drawings of the app, and the camera scenes in them are made up.</p>
     </div>
 
     <div class="feat">
@@ -258,16 +315,6 @@ footer .fine { margin: 40px 0 0; color: var(--muted); font-size: 14px; max-width
         <p>Tap <b>Live</b> to switch to <b>Eco</b>: cameras show still pictures, and one goes live by itself when something moves in front of it.</p>
       </div>
       <div class="clip"><img class="phone" loading="lazy" src="media/live-wall.webp" width="454" height="934" alt="Six cameras in a grid with filters for favourites, outdoor and entry"></div>
-    </div>
-
-    <div class="feat">
-      <div>
-        <div class="tag"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg><span class="chip">Look back</span></div>
-        <h3>Drag back through the day.</h3>
-        <p>Drag or tap anywhere on the timeline. Zoom out to a full 24 hours or in to 5 seconds. The recording plays beside the live picture; double-tap either one to make it fill the space.</p>
-        <p>Mark where a clip starts and ends, then save or share it. Switch cameras and you stay at the same moment.</p>
-      </div>
-      <div class="clip end"><img class="phone" loading="lazy" src="media/split-scrub.webp" width="454" height="934" alt="A vertical timeline with people, cars and parcels marked on it, and buttons to save a 43 second clip"></div>
     </div>
 
     <div class="feat">
@@ -288,17 +335,6 @@ footer .fine { margin: 40px 0 0; color: var(--muted); font-size: 14px; max-width
         <p>Hold a conversation through cameras with a speaker, save a photo, or keep the video floating while you use another app.</p>
       </div>
       <div class="clip end"><img class="phone" loading="lazy" src="media/fullscreen-ptz.webp" width="454" height="934" alt="One camera full screen, with arrows, zoom, saved positions and talk below it"></div>
-    </div>
-
-    <div class="feat">
-      <div>
-        <div class="tag"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 9-8 9 8M5 9.5V21h14V9.5M10 21v-6h4v6"/></svg><span class="chip">Home</span></div>
-        <h3>Cameras, doors and lights together.</h3>
-        <p>Choose the cameras you care about, drag them into order and make each one bigger or smaller. It all fits on one screen without scrolling.</p>
-        <p>Talk, light and siren buttons sit under each camera. Two doors, every siren and every floodlight stay at the bottom.</p>
-        <p class="need">Doors, lights and sirens need your own Home Assistant.</p>
-      </div>
-      <div class="clip end"><img class="phone" loading="lazy" src="media/security-ha.webp" width="454" height="934" alt="Four outdoor cameras of different sizes above buttons for two doors, sirens and lights"></div>
     </div>
 
     <div class="feat">
