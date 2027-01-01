@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,10 +35,6 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import java.io.File
-
-private val KINDS = listOf(
-    null to "Anything", "person" to "People", "car" to "Vehicles", "license_plate" to "Plates", "dog" to "Dogs", "package" to "Parcels",
-)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -82,11 +79,14 @@ fun ReviewScreen(
 
     var text by remember(site.id) { mutableStateOf("") }
     var query by remember(site.id) { mutableStateOf("") }
-    var kind by remember { mutableStateOf<String?>(null) }
+    var kind by remember { mutableStateOf(EventKind.ANYTHING) }
     var days by remember { mutableIntStateOf(7) }
     var reload by remember { mutableIntStateOf(0) }
     var found by remember(site.id) { mutableStateOf<List<FrigateEvent>>(emptyList()) }
     var loading by remember(site.id) { mutableStateOf(false) }
+    var lookedBackTo by remember(site.id) { mutableStateOf<Long?>(null) }
+    // Back to 0 with every other filter, so a new search starts from now.
+    var further by remember(page, site.id, kind, days, query, reload, selectedCamera, selectedArea, cameras) { mutableIntStateOf(0) }
 
     var withSound by remember { mutableStateOf(true) }
     var knownAlert by remember { mutableStateOf<PendingAlert?>(null) }
@@ -96,8 +96,10 @@ fun ReviewScreen(
     var silencing by remember { mutableStateOf<PendingAlert?>(null) }
 
     // Keyed, so changing a filter or switching sites cancels the older search instead of racing it.
-    LaunchedEffect(page, site.id, kind, days, query, reload, selectedCamera, selectedArea, cameras) {
+    LaunchedEffect(page, site.id, kind, days, query, reload, selectedCamera, selectedArea, cameras, further) {
         if (page != 1) return@LaunchedEffect
+        val from = if (further > 0) lookedBackTo else null
+        if (from == null) lookedBackTo = null
         val resolved = resolveEventQueryFilters(cameras, selectedCamera, selectedArea)
         if (resolved == null) {
             found = emptyList()
@@ -106,18 +108,22 @@ fun ReviewScreen(
         }
         loading = true
         val after = System.currentTimeMillis() / 1000L - days * 86_400L
-        val raw = FrigateApi.searchEvents(
-            site = site,
-            cameras = resolved.first,
-            labels = listOfNotNull(kind),
-            zones = resolved.second,
-            afterSec = after,
-            limit = 80,
-        )
-        val q = query.trim()
-        found = if (q.isEmpty()) raw else raw.filter { ev ->
-            (listOf(ev.camera, friendlyCameraName(ev.camera), ev.label, ev.subLabel, ev.plate, ev.description) + ev.zones)
-                .any { it?.contains(q, ignoreCase = true) == true }
+        val result = searchBack(query.trim(), from, kind) { before, limit ->
+            FrigateApi.searchEventsOrNull(
+                site = site,
+                cameras = resolved.first,
+                labels = kind.labels,
+                zones = resolved.second,
+                afterSec = after,
+                beforeSec = before,
+                limit = limit,
+            )
+        }
+        if (from != null && result == null) {
+            onToast("Can't reach ${site.name}")
+        } else {
+            found = (if (from == null) emptyList() else found).plus(result?.found.orEmpty()).distinctBy { it.id }
+            lookedBackTo = result?.lookedBackTo
         }
         loading = false
     }
@@ -127,9 +133,9 @@ fun ReviewScreen(
         val to = (end ?: (start + 20)) + 3
         scope.launch {
             onToast(if (share) "Getting the clip ready" else "Saving clip")
-            val ok = if (share) MediaSaver.shareClip(context, s, camera, from, to, withSound).isSuccess
-            else MediaSaver.saveClipToGallery(context, s, camera, from, to, withSound).isSuccess
-            if (!ok) onToast("Couldn't get that clip from Frigate") else if (!share) onToast("Saved to Movies/FrigView")
+            val said = if (share) MediaSaver.shareClip(context, s, camera, from, to, withSound)
+            else MediaSaver.saveClipToGallery(context, s, camera, from, to, withSound)
+            said?.let(onToast)
         }
     }
 
@@ -230,7 +236,7 @@ fun ReviewScreen(
                         days = when (days) { 1 -> 7; 7 -> 30; else -> 1 }
                     }
                 }
-                items(KINDS) { (label, name) -> UniFiFilterPill(name, kind == label) { kind = label } }
+                items(EventKind.entries) { k -> UniFiFilterPill(k.title, kind == k) { kind = k } }
             }
             Box(Modifier.fillMaxWidth().height(2.dp)) {
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = AccentCyan, trackColor = CardDark)
@@ -301,6 +307,10 @@ fun ReviewScreen(
                     }
                 }
             }
+        } else if (found.isEmpty() && !loading && lookedBackTo != null) {
+            EmptyState(Icons.Outlined.Search, "Nothing found since ${formatDayClock(lookedBackTo ?: 0L)}", "There are older events that haven't been searched yet.") {
+                ShButton("Look further back", { further++ }, variant = ShVariant.Primary)
+            }
         } else if (found.isEmpty() && !loading) {
             EmptyState(Icons.Outlined.Search, "Nothing found", "Try more days or a different filter. If that's a surprise, check that ${site.name} is connected.")
         } else {
@@ -333,6 +343,11 @@ fun ReviewScreen(
                         }
                         SoundItem(withSound) { withSound = it }
                         MenuItem("Delete", Icons.Outlined.Delete, danger = true) { close(); deleting = ev }
+                    }
+                }
+                lookedBackTo?.let { back ->
+                    item(key = "further", span = { GridItemSpan(maxLineSpan) }) {
+                        ShButton("Showing back to ${formatDayClock(back)}. Look further", { further++ }, Modifier.fillMaxWidth(), enabled = !loading)
                     }
                 }
             }
@@ -464,7 +479,7 @@ private fun SwipeAlertCard(
                 }
                 Spacer(Modifier.weight(1f))
                 Box {
-                    IconButton(onClick = { open = true }, modifier = Modifier.size(28.dp)) {
+                    IconButton(onClick = { open = true }, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Outlined.MoreHoriz, contentDescription = "More", tint = TextMuted, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(open, { open = false }, containerColor = PanelDark) { menu { open = false } }

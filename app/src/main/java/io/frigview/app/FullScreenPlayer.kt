@@ -179,6 +179,7 @@ fun FullScreenLiveOverlay(
     onToast: (String) -> Unit,
     onClose: () -> Unit,
     startTalking: Boolean = false,
+    onTalkStarted: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -191,7 +192,7 @@ fun FullScreenLiveOverlay(
     var showPrivacy by remember(camera.id) { mutableStateOf(false) }
     var presets by remember(camera.id) { mutableStateOf<List<String>>(emptyList()) }
     var talking by remember(camera.id) { mutableStateOf(false) }
-    val talkSession = remember(site.id, camera.id) { TwoWayTalkSession() }
+    val talkSession = rememberTalkSession(site.id, camera.id) { talking = false }
 
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -203,10 +204,6 @@ fun FullScreenLiveOverlay(
         } else {
             onToast("Allow the microphone to talk through a camera")
         }
-    }
-
-    DisposableEffect(talkSession) {
-        onDispose { talkSession.stop() }
     }
 
     LaunchedEffect(site.id, camera.id) {
@@ -244,7 +241,12 @@ fun FullScreenLiveOverlay(
         }
     }
 
-    LaunchedEffect(Unit) { if (startTalking) toggleTalk() }
+    LaunchedEffect(Unit) {
+        if (startTalking) {
+            onTalkStarted()
+            toggleTalk()
+        }
+    }
 
     val controlsContent: @Composable ColumnScope.() -> Unit = {
         if (showPtz) {
@@ -320,13 +322,12 @@ fun FullScreenLiveOverlay(
             )
             ShIconButton(Icons.Default.PhotoCamera, "Save a photo", {
                 scope.launch {
-                    val r = MediaSaver.saveSnapshotToGallery(context, site, camera.id)
-                    onToast(if (r.isSuccess) "Saved to Pictures/FrigView" else "Couldn't get a photo from Frigate")
+                    MediaSaver.saveSnapshotToGallery(context, site, camera.id)?.let(onToast)
                 }
             })
             ShIconButton(Icons.Default.Share, "Share a photo", {
                 scope.launch {
-                    if (MediaSaver.shareSnapshot(context, site, camera.id).isFailure) onToast("Couldn't get a photo from Frigate")
+                    MediaSaver.shareSnapshot(context, site, camera.id)?.let(onToast)
                 }
             })
             ShIconButton(Icons.Default.PictureInPictureAlt, "Floating video", onEnterPip)
@@ -339,8 +340,7 @@ fun FullScreenLiveOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(screenEdges())
         ) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 ZoomableBox(modifier = Modifier.fillMaxSize()) {
@@ -373,8 +373,7 @@ fun FullScreenLiveOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(screenEdges())
         ) {
             Box(
                 modifier = Modifier

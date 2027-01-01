@@ -54,6 +54,13 @@ class NetworkTest {
 
     @After fun stop() = server.shutdown()
 
+    /** Frigate up to 0.15 sends every picture along otherwise, which adds up over a long search. */
+    @Test fun aSearchDoesNotFetchThePicturesToo(): Unit = runBlocking {
+        reply = { MockResponse().setBody(if (it.path!!.startsWith("/api/events")) "[]" else "{}") }
+        assertEquals(emptyList<FrigateEvent>(), FrigateApi.searchEventsOrNull(site, limit = 100))
+        assertTrue(seen.any { "limit=100&include_thumbnails=0" in it.path.orEmpty() })
+    }
+
     @Test fun wrongPasswordIsNamedAndNotRepeated(): Unit = runBlocking {
         reply = { MockResponse().setResponseCode(401) }
         val wrong = site.copy(username = "admin", password = "nope")

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,22 +7,43 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// Where the release key is and how to open it. See "Signing a release" in README.md.
+val signing = Properties().apply {
+    rootProject.file("signing.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+fun signingValue(name: String, env: String): String? = signing.getProperty(name) ?: System.getenv(env)
+
 android {
     namespace = "io.frigview.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "io.frigview.app"
         minSdk = 28
-        targetSdk = 35
-        versionCode = 18
-        versionName = "2.3.6"
+        targetSdk = 36
+        versionCode = 19
+        versionName = "2.4.0"
+        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
+        // Without a name it searches the whole app for tests, and Android gives up waiting.
+        testInstrumentationRunnerArguments["class"] = "io.frigview.app.OnDeviceTest"
+    }
+
+    signingConfigs {
+        signingValue("storeFile", "FRIGVIEW_STORE_FILE")?.let { path ->
+            create("release") {
+                storeFile = rootProject.file(path)
+                storePassword = signingValue("storePassword", "FRIGVIEW_STORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "FRIGVIEW_KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "FRIGVIEW_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            // Without a release key the build comes out unsigned. Never fall back to the debug key.
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -29,17 +52,23 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
     }
 
+    // Android's own test runner, for app/src/androidTest.
+    useLibrary("android.test.runner")
+    useLibrary("android.test.base")
+
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 
@@ -70,6 +99,12 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("com.google.zxing:core:3.5.3")
 
+    constraints {
+        // Media3 asks for an older Guava, which has CVE-2026-102554.
+        implementation("com.google.guava:guava:33.7.2-android")
+    }
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

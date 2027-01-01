@@ -43,6 +43,7 @@
         android:layout_marginTop="6dp"
         android:layout_weight="1"
         android:background="#262626"
+        android:contentDescription="Latest picture from your camera"
         android:scaleType="centerCrop" />
 
     <LinearLayout

@@ -7,16 +7,26 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URLEncoder
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -25,34 +35,113 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.KeyManager
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLException
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
+private const val BAD_CERT = "This server's certificate isn't one this phone knows. Press Test in Settings to look at it"
+
+/** The certificate a server showed, for the user to compare and accept. [endpoint] is "host:port". */
+data class ServerCert(val endpoint: String, val fingerprint: String, val subject: String, val expires: String)
+
+/** The server's certificate isn't one this phone trusts. The user can look at it and accept it. */
+class CertificateNotTrusted(val url: String) : Exception(BAD_CERT)
+
+private fun JsonElement?.obj(): JsonObject? = this as? JsonObject
+private fun JsonElement?.arr(): JsonArray? = this as? JsonArray
+private fun JsonElement?.prim(): JsonPrimitive? = this as? JsonPrimitive
+private fun JsonElement?.text(): String? = prim()?.contentOrNull
+private fun JsonArray?.texts(): List<String> = orEmpty().mapNotNull { it.text() }
+
+/** The request went out but no answer came back, so it may or may not have worked. */
+class OutcomeUnknown : Exception("No answer from Home Assistant. It may still have happened, so check before trying again")
+
+private const val NEEDS_HTTPS = "Use https:// for this address, so your login can't be read on the way"
+
+private const val HTTP_NOT_ALLOWED = "This server only answers without encryption (http). To send your login that way inside your home network, turn on Allow unencrypted logins"
+
+fun certFingerprint(cert: X509Certificate): String =
+    MessageDigest.getInstance("SHA-256").digest(cert.encoded).joinToString(":") { "%02X".format(it) }
+
+fun isCertificateProblem(e: Throwable): Boolean =
+    generateSequence(e) { it.cause }.take(8).any { it is GeneralSecurityException || it is SSLPeerUnverifiedException }
+
+/** The address behind a certificate problem. A host can run several things, so its usual [port] comes first. */
+private fun likeliest(urls: List<String>, port: Int): String? = urls.firstOrNull { it.toHttpUrlOrNull()?.port == port } ?: urls.firstOrNull()
+
+/** OkHttp answers a header it can't send with an exception that crashes the app and quotes the value. */
+private fun Request.Builder.addHeaders(headers: List<CustomHeader>) {
+    for (h in headers) {
+        headerProblem(h)?.let { throw IOException(it) }
+        if (h.key.isNotBlank() && h.value.isNotBlank()) header(h.key.trim(), h.value.trim())
+    }
+}
+
 object NetworkClients {
-    private val cookieStore = ConcurrentHashMap<String, MutableMap<String, Cookie>>()
+    /** What a login belongs to. Change any of it and the old cookies no longer count. */
+    private data class SessionKey(val siteId: String, val baseUrl: String, val externalUrl: String, val username: String, val password: String)
 
-    private val cookieJar = object : CookieJar {
+    private data class ClientKey(val site: SiteConfig, val kind: String)
+
+    /** One site's cookies, kept by the usual rules on domain, path, expiry and https. */
+    internal class SiteCookies : CookieJar {
+        private val cookies = mutableListOf<Cookie>()
+
+        @Synchronized
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            val map = cookieStore.getOrPut(url.host) { ConcurrentHashMap() }
-            for (c in cookies) map[c.name] = c
+            for (c in cookies) {
+                this.cookies.removeAll { it.name == c.name && it.domain == c.domain && it.path == c.path }
+                this.cookies += c
+            }
         }
 
+        @Synchronized
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
-            return cookieStore[url.host]?.values?.toList() ?: emptyList()
+            cookies.removeAll { it.expiresAt < System.currentTimeMillis() }
+            return cookies.filter { it.matches(url) }
         }
     }
 
-    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-    private val trustAllManager = object : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    /** Trusts what the phone trusts, plus the exact certificates the user accepted for this site. */
+    @SuppressLint("CustomX509TrustManager")
+    private class PinnedTrust(private val system: X509TrustManager, private val accepted: Set<String>) : X509ExtendedTrustManager() {
+        /** Certificates that passed the phone's own checks. These still need the right host name. */
+        val passedSystem: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        private fun check(chain: Array<out X509Certificate>, bySystem: () -> Unit) {
+            val print = certFingerprint(chain[0])
+            try {
+                bySystem()
+                passedSystem += print
+            } catch (e: CertificateException) {
+                if (print !in accepted) throw e
+            }
+        }
+
+        private val extended get() = system as? X509ExtendedTrustManager
+        override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) =
+            check(chain) { system.checkServerTrusted(chain, authType) }
+        override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) =
+            check(chain) { extended?.checkServerTrusted(chain, authType, socket) ?: system.checkServerTrusted(chain, authType) }
+        override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) =
+            check(chain) { extended?.checkServerTrusted(chain, authType, engine) ?: system.checkServerTrusted(chain, authType) }
+        override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) = system.checkClientTrusted(chain, authType)
+        override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) = system.checkClientTrusted(chain, authType)
+        override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) = system.checkClientTrusted(chain, authType)
+        override fun getAcceptedIssuers(): Array<X509Certificate> = system.acceptedIssuers
     }
 
-    private val sitesByHost = ConcurrentHashMap<String, SiteConfig>()
-    private val clientCache = ConcurrentHashMap<String, OkHttpClient>()
+    private val sitesById = ConcurrentHashMap<String, SiteConfig>()
+    private val sessions = ConcurrentHashMap<SessionKey, SiteCookies>()
+    private val clientCache = ConcurrentHashMap<ClientKey, OkHttpClient>()
+
+    private fun sessionKey(site: SiteConfig) = SessionKey(site.id, site.baseUrl, site.externalUrl, site.username, site.password)
+
+    internal fun cookiesFor(site: SiteConfig): SiteCookies = sessions.getOrPut(sessionKey(site)) { SiteCookies() }
 
     private val defaultTrustManager: X509TrustManager by lazy {
         val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
@@ -62,11 +151,9 @@ object NetworkClients {
     }
 
     fun syncSiteConfigs(sites: List<SiteConfig>) {
-        sitesByHost.clear()
-        for (site in sites) {
-            hostOf(site.baseUrl)?.let { sitesByHost[it] = site }
-            hostOf(site.externalUrl)?.let { sitesByHost[it] = site }
-        }
+        sitesById.clear()
+        sites.associateByTo(sitesById) { it.id }
+        sessions.keys.retainAll(sites.map(::sessionKey).toSet())
         clientCache.clear()
         FrigateApi.clearResolvedHosts()
         HomeAssistantApi.clearResolvedHosts()
@@ -116,87 +203,159 @@ object NetworkClients {
         OkHttpClient.Builder()
             .dispatcher(sharedDispatcher)
             .connectionPool(sharedConnectionPool)
-            .followRedirects(true)
-            .followSslRedirects(true)
+            // Followed by hand in [Logins], which knows which addresses may see a login.
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(6, TimeUnit.SECONDS)
             .writeTimeout(6, TimeUnit.SECONDS)
             .build()
     }
 
-    private fun buildClient(site: SiteConfig?, streaming: Boolean, sendFrigateLogin: Boolean = true): OkHttpClient {
-        val keyManagers = site?.let { loadKeyManagers(it.clientCertPath, it.clientCertPassword) }
-        val trustSelfSigned = site?.allowSelfSignedTls ?: false
-        val tm: X509TrustManager = if (trustSelfSigned) trustAllManager else defaultTrustManager
-        val ssl = SSLContext.getInstance("TLS").apply {
-            init(keyManagers, arrayOf<TrustManager>(tm), SecureRandom())
-        }
-        val siteHeadersInterceptor = Interceptor { chain ->
-            val orig = chain.request()
-            val rb = orig.newBuilder()
-            var hasExplicitAuth = orig.header("Authorization") != null
-            site?.customHeaders?.forEach { h ->
-                val k = h.key.trim()
-                val v = h.value.trim()
-                if (k.isNotEmpty() && v.isNotEmpty()) {
-                    rb.header(k, v)
-                    if (k.equals("Authorization", ignoreCase = true)) hasExplicitAuth = true
+    /**
+     * Adds a site's logins, but only on requests to the site's own addresses. Redirects are followed
+     * between those addresses and nowhere else, so no other server ever gets to see a login.
+     */
+    private class Logins(private val site: SiteConfig, private val origins: List<HttpUrl>, private val cookies: SiteCookies?) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            var request = chain.request()
+            repeat(5) {
+                if (origins.none { it.sameOrigin(request.url) } || !allowed(request.url)) {
+                    throw IOException("Not one of ${site.name}'s addresses")
                 }
+                val response = chain.proceed(if (cookies == null) request else withFrigateLogin(request, cookies))
+                val next = nextStop(request, response) ?: return response
+                response.close()
+                request = request.newBuilder().url(next).build()
             }
-            if (!hasExplicitAuth && site != null && site.proxyBasicUser.isNotBlank()) {
+            throw IOException("Redirected too many times")
+        }
+
+        private fun allowed(url: HttpUrl) = (cookies != null && !site.hasFrigateLogin()) || site.mayLogInTo(url)
+
+        private fun nextStop(request: Request, response: Response): HttpUrl? {
+            if (response.code !in setOf(301, 302, 303, 307, 308) || request.method !in setOf("GET", "HEAD")) return null
+            val next = response.header("Location")?.let(request.url::resolve) ?: return null
+            if (request.isHttps && !next.isHttps) return null
+            return next.takeIf { origins.any { o -> o.sameOrigin(it) } }
+        }
+
+        private fun withFrigateLogin(orig: Request, cookies: SiteCookies): Request {
+            val rb = orig.newBuilder()
+            rb.addHeaders(site.customHeaders)
+            var hasExplicitAuth = rb.build().header("Authorization") != null
+            if (!hasExplicitAuth && site.proxyBasicUser.isNotBlank()) {
                 rb.header("Authorization", Credentials.basic(site.proxyBasicUser.trim(), site.proxyBasicPass))
                 hasExplicitAuth = true
             }
-            if (!hasExplicitAuth && sendFrigateLogin) {
-                val token = cookieStore[orig.url.host]?.get("frigate_token")?.value
-                if (!token.isNullOrBlank()) {
-                    rb.header("Authorization", "Bearer $token")
-                }
+            if (!hasExplicitAuth) {
+                cookies.loadForRequest(orig.url).firstOrNull { it.name == "frigate_token" && it.value.isNotBlank() }
+                    ?.let { rb.header("Authorization", "Bearer ${it.value}") }
             }
-            chain.proceed(rb.build())
+            return rb.build()
         }
+    }
 
-        val b = baseOkHttp.newBuilder()
-            .sslSocketFactory(ssl.socketFactory, tm)
-            .cookieJar(if (sendFrigateLogin) cookieJar else CookieJar.NO_COOKIES)
-            .addInterceptor(siteHeadersInterceptor)
+    private fun OkHttpClient.Builder.trustFor(site: SiteConfig?): OkHttpClient.Builder {
+        val keyManagers = site?.let { loadKeyManagers(it.clientCertPath, it.clientCertPassword) }
+        val pins = site?.trustedCerts.orEmpty()
+        val pinned = if (pins.isEmpty()) null else PinnedTrust(defaultTrustManager, pins.values.toSet())
+        val tm: X509TrustManager = pinned ?: defaultTrustManager
+        val ssl = SSLContext.getInstance("TLS").apply {
+            init(keyManagers, arrayOf<TrustManager>(tm), SecureRandom())
+        }
+        sslSocketFactory(ssl.socketFactory, tm)
+        if (pinned != null) {
+            val byName = baseOkHttp.hostnameVerifier
+            // An accepted certificate counts for the one address it was accepted for.
+            hostnameVerifier { host, session ->
+                val print = (session.peerCertificates.firstOrNull() as? X509Certificate)?.let(::certFingerprint)
+                print != null && (pins["$host:${session.peerPort}"] == print || (print in pinned.passedSystem && byName.verify(host, session)))
+            }
+        }
+        return this
+    }
+
+    private fun buildClient(site: SiteConfig, streaming: Boolean, origins: List<String>, cookies: SiteCookies?): OkHttpClient =
+        baseOkHttp.newBuilder()
+            .trustFor(site)
+            .cookieJar(cookies ?: CookieJar.NO_COOKIES)
+            .addInterceptor(Logins(site, origins.mapNotNull { it.toHttpUrlOrNull() }, cookies))
             // Zero ping overhead on REST clients; 45s keepalive on streaming/WS clients (3x fewer radio wakeups than 15s).
             .pingInterval(if (streaming) 45L else 0L, TimeUnit.SECONDS)
             .readTimeout(if (streaming) 0L else 12L, TimeUnit.SECONDS)
-        if (trustSelfSigned) b.hostnameVerifier { _, _ -> true }
-        return b.build()
-    }
+            .build()
 
-    fun clientFor(site: SiteConfig, streaming: Boolean = false): OkHttpClient {
-        val headersSig = site.customHeaders.joinToString("|") { "${it.key}=${it.value}" }
-        val key = "${site.id}|$streaming|${site.clientCertPath}|${site.clientCertPassword.hashCode()}|${headersSig.hashCode()}|${site.proxyBasicUser}|${site.proxyBasicPass.hashCode()}|${site.allowSelfSignedTls}"
-        return clientCache.getOrPut(key) { buildClient(site, streaming) }
-    }
+    fun clientFor(site: SiteConfig, streaming: Boolean = false): OkHttpClient =
+        clientCache.getOrPut(ClientKey(site, if (streaming) "stream" else "rest")) {
+            buildClient(site, streaming, FrigateApi.candidates(site), cookiesFor(site))
+        }
+
+    /** Home Assistant gets its own client. It must never see Frigate's proxy headers, cookies or login. */
+    fun haClientFor(site: SiteConfig): OkHttpClient =
+        clientCache.getOrPut(ClientKey(site, "ha")) {
+            buildClient(site, streaming = false, HomeAssistantApi.candidates(site), cookies = null)
+        }
 
     /**
-     * Home Assistant gets its own client. It must never see Frigate's proxy headers, cookies or login,
-     * and since it carries the access token, certificates are only waved through on the home network.
+     * For finding out which address answers. It carries no login, cookie or header, whatever the site
+     * has. A client certificate is shown if there is one: that proves who we are without giving
+     * anything away that could be used again, and such servers don't answer without it.
      */
-    fun haClientFor(site: SiteConfig, baseUrl: String): OkHttpClient {
-        val trustSelfSigned = site.allowSelfSignedTls && isLanHost(hostOf(baseUrl))
-        val key = "ha|${site.id}|$trustSelfSigned|${site.clientCertPath}|${site.clientCertPassword.hashCode()}"
-        return clientCache.getOrPut(key) {
-            val bare = site.copy(customHeaders = emptyList(), proxyBasicUser = "", allowSelfSignedTls = trustSelfSigned)
-            buildClient(bare, streaming = false, sendFrigateLogin = false)
+    fun probeClientFor(site: SiteConfig): OkHttpClient =
+        clientCache.getOrPut(ClientKey(site, "probe")) {
+            baseOkHttp.newBuilder()
+                .trustFor(site)
+                .connectTimeout(2200, TimeUnit.MILLISECONDS)
+                .readTimeout(2500, TimeUnit.MILLISECONDS)
+                .build()
+        }
+
+    /** True if something that could be the server answers at [url]. */
+    fun answers(client: OkHttpClient, url: String): Boolean =
+        client.newCall(Request.Builder().url(url).build()).execute().use {
+            // Sign-in pages in front of a server redirect elsewhere. Over http it only means "use https".
+            it.isSuccessful || it.code in setOf(401, 403, 407, 429) || (it.isRedirect && it.request.isHttps)
+        }
+
+    /** Reads the certificate at [url] without trusting it: the handshake is broken off before anything is sent. */
+    suspend fun serverCertificate(url: String): Result<ServerCert> = withContext(Dispatchers.IO) {
+        runCatching {
+            val u = url.toHttpUrlOrNull()?.takeIf { it.isHttps } ?: error("Not an https address")
+            var seen: X509Certificate? = null
+            @SuppressLint("CustomX509TrustManager")
+            val look = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = throw CertificateException()
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    seen = chain?.firstOrNull()
+                    throw CertificateException("Only looking")
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(look), SecureRandom()) }
+            Socket().use { raw ->
+                raw.connect(InetSocketAddress(u.host, u.port), 5000)
+                raw.soTimeout = 5000
+                runCatching { (ssl.socketFactory.createSocket(raw, u.host, u.port, true) as SSLSocket).startHandshake() }
+            }
+            val cert = seen ?: error("The server didn't show a certificate")
+            ServerCert(
+                endpoint = "${u.host}:${u.port}",
+                fingerprint = certFingerprint(cert),
+                subject = cert.subjectX500Principal.name,
+                expires = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cert.notAfter),
+            )
         }
     }
 
-    fun clientForUrl(url: String, streaming: Boolean = false): OkHttpClient {
-        val host = hostOf(url)
-        val site = host?.let { sitesByHost[it] }
-        return if (site != null) clientFor(site, streaming) else if (streaming) streamOkHttp else okHttp
-    }
+    /** Picture addresses name their site after a #, which is never sent. Two sites can share an address. */
+    internal fun clientForImage(url: HttpUrl): OkHttpClient =
+        url.fragment?.let { sitesById[it] }?.let { clientFor(it) } ?: baseOkHttp
 
-    val okHttp: OkHttpClient by lazy { buildClient(null, streaming = false) }
-    val streamOkHttp: OkHttpClient by lazy { buildClient(null, streaming = true) }
+    fun forImage(url: String, site: SiteConfig): String = "$url#${URLEncoder.encode(site.id, "UTF-8").replace("+", "%20")}"
 
     fun buildImageLoader(context: Context): ImageLoader =
         ImageLoader.Builder(context)
-            .callFactory(Call.Factory { req -> clientForUrl(req.url.toString(), streaming = false).newCall(req) })
+            .callFactory(Call.Factory { req -> clientForImage(req.url).newCall(req) })
             .memoryCache {
                 MemoryCache.Builder(context)
                     .maxSizePercent(0.20)
@@ -211,27 +370,19 @@ object NetworkClients {
             .respectCacheHeaders(false)
             .crossfade(false)
             .build()
-
-    fun cookieHeaderFor(url: String): String {
-        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return ""
-        return cookieStore[host]?.values?.joinToString("; ") { "${it.name}=${it.value}" } ?: ""
-    }
-
-    fun frigateTokenFor(url: String): String? {
-        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return null
-        return cookieStore[host]?.get("frigate_token")?.value
-    }
 }
 
 object FrigateApi {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-    private val loggedInHosts = ConcurrentHashMap<String, Long>()
+    // By site as well as address: two sites can use one server with different users.
+    private val loggedInHosts = ConcurrentHashMap<Pair<Any, String>, Long>()
     private val resolvedBases = TtlCache<String, String>(ttlMs = 5 * 60_000L)
-    private val refusedLogins = ConcurrentHashMap<String, Long>()
+    private val refusedLogins = ConcurrentHashMap<Pair<Any, String>, Long>()
     private val problems = ConcurrentHashMap<String, SiteProblem>()
+    private val badCerts = ConcurrentHashMap<String, String>()
 
-    enum class SiteProblem { LOGIN, CERTIFICATE }
+    enum class SiteProblem { LOGIN, CERTIFICATE, UNENCRYPTED, NEEDS_HTTPS, ADDRESS }
 
     /** Why the last request failed, when it was something other than not getting through. */
     fun problemWith(siteId: String): SiteProblem? = problems[siteId]
@@ -241,21 +392,22 @@ object FrigateApi {
         loggedInHosts.clear()
         refusedLogins.clear()
         problems.clear()
+        badCerts.clear()
+        outdoorIds.clear()
     }
 
-    private fun cleanUrl(url: String): String = url.trim().trimEnd('/')
+    private fun usable(site: SiteConfig, raw: String): List<String> =
+        expandFrigateCandidates(raw).filter { !site.hasFrigateLogin() || it.toHttpUrlOrNull()?.let(site::mayLogInTo) == true }
 
-    private fun localCandidates(site: SiteConfig): List<String> =
-        expandFrigateCandidates(site.baseUrl, isExternal = false)
+    private fun localCandidates(site: SiteConfig): List<String> = usable(site, site.baseUrl)
 
-    private fun externalCandidates(site: SiteConfig): List<String> =
-        expandFrigateCandidates(site.externalUrl, isExternal = true)
+    private fun externalCandidates(site: SiteConfig): List<String> = usable(site, site.externalUrl)
 
-    private fun allCandidates(site: SiteConfig): List<String> =
-        (localCandidates(site) + externalCandidates(site)).distinct()
+    /** Every address Frigate may be asked at, best first. */
+    fun candidates(site: SiteConfig): List<String> = (localCandidates(site) + externalCandidates(site)).distinct()
 
     fun effectiveBase(site: SiteConfig): String {
-        val candidates = allCandidates(site)
+        val candidates = candidates(site)
         val cached = resolvedBases.getEvenStale(site.id)
         if (cached != null && cached in candidates) return cached
         return candidates.firstOrNull().orEmpty()
@@ -266,28 +418,32 @@ object FrigateApi {
         return ext.isNotEmpty() && effectiveBase(site) in ext
     }
 
-    /** Probes a list of candidate URLs in parallel and returns the highest-priority reachable one. */
+    /** Probes a list of candidate URLs in parallel, without any login, and returns the highest-priority reachable one. */
     private suspend fun probeFirstReachable(site: SiteConfig, candidates: List<String>): String? = coroutineScope {
-        if (candidates.isEmpty()) return@coroutineScope null
-        val probeClient = NetworkClients.clientFor(site).newBuilder()
-            .connectTimeout(2200, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
-            .build()
-        var sawCertError = false
-        val results = candidates.map { candidate ->
-            async(Dispatchers.IO) {
-                val ok = runCatching {
-                    val req = Request.Builder().url("$candidate/api/version").get().build()
-                    probeClient.newCall(req).execute().use { it.code in 200..499 }
-                }.onFailure { err ->
-                    if (err is SSLException) sawCertError = true
-                }.getOrDefault(false)
-                if (ok) candidate else null
-            }
-        }.map { it.await() }
-        val winner = results.firstOrNull { it != null }
-        if (winner == null && sawCertError) problems[site.id] = SiteProblem.CERTIFICATE
-        winner
+        val client = NetworkClients.probeClientFor(site)
+        val results = candidates.map { async(Dispatchers.IO) { runCatching { NetworkClients.answers(client, "$it/api/version") } } }.awaitAll()
+        likeliest(candidates.filterIndexed { i, _ -> results[i].exceptionOrNull()?.let(::isCertificateProblem) == true }, 8971)
+            ?.let { badCerts.putIfAbsent(site.id, it) }
+        results.indexOfFirst { it.getOrDefault(false) }.let(candidates::getOrNull)
+    }
+
+    /** Says why none of a site's addresses can be used, when that is something the user can put right. */
+    private suspend fun explainFailure(site: SiteConfig) {
+        val typed = listOf(site.baseUrl, site.externalUrl)
+        val blocked = typed.flatMap(::expandFrigateCandidates) - candidates(site).toSet()
+        when {
+            typed.any { addressProblem(it) != null } -> problems[site.id] = SiteProblem.ADDRESS
+            badCerts.containsKey(site.id) -> problems[site.id] = SiteProblem.CERTIFICATE
+            blocked.isEmpty() -> forgetHttpProblem(site.id)
+            // Allowing http only ever helps inside the home network.
+            blocked.none { isLanHost(it.toHttpUrlOrNull()?.host) } -> problems[site.id] = SiteProblem.NEEDS_HTTPS
+            probeFirstReachable(site, blocked.filter { isLanHost(it.toHttpUrlOrNull()?.host) }) != null -> problems[site.id] = SiteProblem.UNENCRYPTED
+            else -> forgetHttpProblem(site.id)
+        }
+    }
+
+    private fun forgetHttpProblem(siteId: String) {
+        problems.computeIfPresent(siteId) { _, p -> p.takeIf { it != SiteProblem.UNENCRYPTED && it != SiteProblem.NEEDS_HTTPS } }
     }
 
     /**
@@ -300,9 +456,12 @@ object FrigateApi {
         val local = localCandidates(site)
         val ext = externalCandidates(site)
         val all = (local + ext).distinct()
-        if (all.isEmpty()) return@withContext ""
-        // Single explicit URL configured: skip all guessing!
-        if (all.size == 1) {
+        if (all.isEmpty()) {
+            explainFailure(site)
+            return@withContext ""
+        }
+        // Single explicit URL configured: skip all guessing! Unless http was ruled out: then it may be the one that works.
+        if (all.size == 1 && listOf(site.baseUrl, site.externalUrl).flatMap(::expandFrigateCandidates).distinct().size == 1) {
             resolvedBases.put(site.id, all.first())
             return@withContext all.first()
         }
@@ -310,9 +469,10 @@ object FrigateApi {
             val cached = resolvedBases.getIfFresh(site.id)
             if (cached != null && cached in all) return@withContext cached
         }
-        val chosen = probeFirstReachable(site, local)
-            ?: probeFirstReachable(site, ext)
-            ?: all.first()
+        badCerts.remove(site.id)
+        val found = probeFirstReachable(site, local) ?: probeFirstReachable(site, ext)
+        if (found == null) explainFailure(site)
+        val chosen = found ?: all.first()
         resolvedBases.put(site.id, chosen)
         chosen
     }
@@ -321,35 +481,45 @@ object FrigateApi {
 
     suspend fun testConnection(site: SiteConfig): Result<String> = withContext(Dispatchers.IO) {
         if (!site.hasAnyUrl()) return@withContext Result.failure(IllegalStateException("Enter a Frigate hostname or URL first"))
+        (listOf(site.baseUrl, site.externalUrl).firstNotNullOfOrNull(::addressProblem) ?: site.customHeaders.firstNotNullOfOrNull(::headerProblem))?.let {
+            return@withContext Result.failure(IllegalStateException(it))
+        }
         if (site.clientCertPath.isNotBlank()) {
             NetworkClients.inspectClientCert(site.clientCertPath, site.clientCertPassword).onFailure {
                 return@withContext Result.failure(IllegalStateException("mTLS cert error: ${it.message}"))
             }
         }
+        problems.remove(site.id)
+        badCerts.remove(site.id)
         val activeUrl = resolveActiveBase(site, force = true)
-        if (activeUrl.isBlank()) return@withContext Result.failure(IllegalStateException("No valid URL configured"))
+        when (problems[site.id]) {
+            SiteProblem.UNENCRYPTED -> return@withContext Result.failure(IllegalStateException(HTTP_NOT_ALLOWED))
+            SiteProblem.CERTIFICATE -> return@withContext Result.failure(CertificateNotTrusted(badCerts[site.id] ?: activeUrl))
+            else -> if (activeUrl.isBlank()) return@withContext Result.failure(IllegalStateException(NEEDS_HTTPS))
+        }
         refusedLogins.clear()
         ensureLogin(site, force = true)
         val client = NetworkClients.clientFor(site)
-        val req = Request.Builder().url("$activeUrl/api/config").get().build()
         runCatching {
+            val req = Request.Builder().url("$activeUrl/api/config").get().build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val hint = when (resp.code) {
                         401, 403 -> " (check custom headers / proxy auth / Frigate credentials)"
                         404 -> " (check reverse proxy base path)"
+                        in 300..399 -> " (this address sends you somewhere else. Use the one it ends up at)"
                         else -> ""
                     }
                     error("HTTP ${resp.code}$hint")
                 }
                 val text = resp.body?.string().orEmpty()
-                val root = json.parseToJsonElement(text).jsonObject
-                val camCount = root["cameras"]?.jsonObject?.size ?: 0
+                val root = runCatching { json.parseToJsonElement(text) }.getOrNull().obj() ?: error("That isn't a Frigate server")
+                val camCount = root["cameras"].obj()?.size ?: 0
                 val via = if (isUsingExternalProxy(site)) "External Proxy" else "Direct"
                 val mtlsTag = if (site.clientCertPath.isNotBlank()) " + mTLS" else ""
                 "Connected ($via$mtlsTag) at $activeUrl — $camCount cameras"
             }
-        }
+        }.recoverCatching { throw if (isCertificateProblem(it)) CertificateNotTrusted(activeUrl) else it }
     }
 
     suspend fun ensureLogin(site: SiteConfig, force: Boolean = false): Boolean =
@@ -357,23 +527,24 @@ object FrigateApi {
             val b = base(site)
             if (b.isBlank() || site.username.isBlank()) return@withContext true
             val url = "$b/api/login"
-            val last = loggedInHosts[url] ?: 0L
+            val login = NetworkClients.cookiesFor(site) to url
+            val last = loggedInHosts[login] ?: 0L
             if (!force && System.currentTimeMillis() - last < 30 * 60_000L) return@withContext true
             // Repeating a wrong password every second can get the phone locked out.
-            if (System.currentTimeMillis() - (refusedLogins[url] ?: 0L) < 30_000L) return@withContext false
+            if (System.currentTimeMillis() - (refusedLogins[login] ?: 0L) < 30_000L) return@withContext false
             val payload = buildJsonObject {
                 put("user", site.username)
                 put("password", site.password)
             }.toString()
-            val req = Request.Builder().url(url).post(payload.toRequestBody(jsonMedia)).build()
             runCatching {
+                val req = Request.Builder().url(url).post(payload.toRequestBody(jsonMedia)).build()
                 NetworkClients.clientFor(site).newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        loggedInHosts[url] = System.currentTimeMillis()
-                        refusedLogins.remove(url)
+                        loggedInHosts[login] = System.currentTimeMillis()
+                        refusedLogins.remove(login)
                         true
                     } else {
-                        if (resp.code == 401) refusedLogins[url] = System.currentTimeMillis()
+                        if (resp.code == 401) refusedLogins[login] = System.currentTimeMillis()
                         false
                     }
                 }
@@ -397,7 +568,7 @@ object FrigateApi {
     }
 
     private fun relativePath(site: SiteConfig, url: String): String =
-        allCandidates(site)
+        candidates(site)
             .firstOrNull { it.isNotBlank() && url.startsWith("$it/") }
             ?.let { url.removePrefix(it) } ?: url
 
@@ -413,8 +584,15 @@ object FrigateApi {
                 }
             }
             val currentBase = base(site)
+            if (currentBase.isBlank()) {
+                explainFailure(site)
+                return@withContext null
+            }
             val (code, body) = runCatching { callOn(currentBase) }.getOrElse {
-                if (it is SSLException) problems[site.id] = SiteProblem.CERTIFICATE else problems.remove(site.id)
+                if (isCertificateProblem(it)) {
+                    badCerts[site.id] = currentBase
+                    problems[site.id] = SiteProblem.CERTIFICATE
+                } else if (problems[site.id].let { p -> p != SiteProblem.UNENCRYPTED && p != SiteProblem.NEEDS_HTTPS }) problems.remove(site.id)
                 0 to null
             }
             if (body != null) return@withContext body
@@ -424,7 +602,7 @@ object FrigateApi {
             }
             // Try another address/candidate only when this one can't be reached. A 404 is a real answer.
             if (code != 0 && code !in 502..504) return@withContext null
-            val remaining = allCandidates(site).filterNot { it == currentBase }
+            val remaining = candidates(site).filterNot { it == currentBase }
             if (remaining.isEmpty()) return@withContext null
             val alt = probeFirstReachable(site, remaining) ?: remaining.first()
             resolvedBases.put(site.id, alt)
@@ -444,8 +622,8 @@ object FrigateApi {
 
         val camGroups = mutableMapOf<String, MutableList<String>>()
         val outsideFromFrigate = mutableSetOf<String>()
-        root["camera_groups"]?.jsonObject?.forEach { (gName, gVal) ->
-            val cams = gVal.jsonObject["cameras"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+        root["camera_groups"].obj()?.forEach { (gName, gVal) ->
+            val cams = gVal.obj()?.get("cameras").arr().texts()
             for (c in cams) {
                 camGroups.getOrPut(c) { mutableListOf() }.add(gName)
                 if (gName.contains("out", ignoreCase = true) || gName.contains("ext", ignoreCase = true)) {
@@ -455,7 +633,7 @@ object FrigateApi {
         }
         val outdoorSet = if (site.outdoorCameras.isNotEmpty()) site.outdoorCameras.toSet() else outsideFromFrigate
 
-        val camerasObj = root["cameras"]?.jsonObject ?: return emptyList()
+        val camerasObj = root["cameras"].obj() ?: return emptyList()
         val go2rtcNames = ((root["go2rtc"] as? JsonObject)?.get("streams") as? JsonObject)?.keys?.takeIf { it.isNotEmpty() }
             ?: getText(site, "/api/go2rtc/streams")?.let { t -> runCatching { json.parseToJsonElement(t).jsonObject.keys }.getOrNull() }
             ?: emptySet()
@@ -464,8 +642,8 @@ object FrigateApi {
         }
         val list = mutableListOf<CameraInfo>()
         for ((camId, camVal) in camerasObj) {
-            val obj = camVal.jsonObject
-            val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+            val obj = camVal.obj() ?: continue
+            val enabled = obj["enabled"].prim()?.booleanOrNull ?: true
             if (!enabled) continue
             val live = (obj["live"] as? JsonObject)?.get("streams") as? JsonObject
             val liveNames = live?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }?.toMap().orEmpty()
@@ -476,7 +654,7 @@ object FrigateApi {
                 on("record")?.let { put("recordings", it) }
                 on("snapshots")?.let { put("snapshots", it) }
             }
-            val hasPtz = obj["onvif"]?.jsonObject?.get("host")?.jsonPrimitive?.contentOrNull?.isNotBlank() == true ||
+            val hasPtz = obj["onvif"].obj()?.get("host").text()?.isNotBlank() == true ||
                 camId.contains("ptz", ignoreCase = true)
             val zones = (obj["zones"] as? JsonObject)?.keys?.sorted() ?: emptyList()
             list.add(
@@ -502,6 +680,16 @@ object FrigateApi {
         )
     }
 
+    private val outdoorIds = TtlCache<String, List<String>>(ttlMs = 10 * 60_000L)
+
+    /** The cameras chosen in Settings, or else those in an outdoor group in Frigate. Null if Frigate didn't answer. */
+    suspend fun outdoorCameras(site: SiteConfig): List<String>? {
+        if (site.outdoorCameras.isNotEmpty()) return site.outdoorCameras
+        outdoorIds.getIfFresh(site.id)?.let { return it }
+        val all = fetchCameras(site).ifEmpty { return null }
+        return all.filter { it.isOutdoor }.map { it.id }.also { outdoorIds.put(site.id, it) }
+    }
+
     suspend fun fetchRecentEvents(
         site: SiteConfig,
         cameras: List<String> = emptyList(),
@@ -517,9 +705,23 @@ object FrigateApi {
         afterSec: Long? = null,
         beforeSec: Long? = null,
         limit: Int = 60,
-    ): List<FrigateEvent> {
+    ): List<FrigateEvent> = searchEventsOrNull(site, cameras, labels, zones, subLabels, afterSec, beforeSec, limit).orEmpty()
+
+    /** Null when Frigate didn't answer, which is not the same as nothing having happened. */
+    suspend fun searchEventsOrNull(
+        site: SiteConfig,
+        cameras: List<String> = emptyList(),
+        labels: List<String> = emptyList(),
+        zones: List<String> = emptyList(),
+        subLabels: List<String> = emptyList(),
+        afterSec: Long? = null,
+        beforeSec: Long? = null,
+        limit: Int = 60,
+    ): List<FrigateEvent>? {
         val params = buildList {
             add("limit=$limit")
+            // Older versions of Frigate otherwise put every picture in the list.
+            add("include_thumbnails=0")
             if (cameras.isNotEmpty()) add("cameras=${cameras.joinToString(",")}")
             if (labels.isNotEmpty()) add("labels=${labels.joinToString(",")}")
             if (zones.isNotEmpty()) add("zones=${zones.joinToString(",")}")
@@ -527,29 +729,29 @@ object FrigateApi {
             if (afterSec != null) add("after=$afterSec")
             if (beforeSec != null) add("before=$beforeSec")
         }.joinToString("&")
-        val text = getText(site, "/api/events?$params") ?: return emptyList()
-        val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return emptyList()
+        val text = getText(site, "/api/events?$params") ?: return null
+        val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return null
         return arr.mapNotNull { el ->
-            val o = el.jsonObject
-            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val cam = o["camera"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val label = o["label"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val start = o["start_time"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null
-            val end = o["end_time"]?.jsonPrimitive?.doubleOrNull
-            val data = o["data"]?.jsonObject
+            val o = el.obj() ?: return@mapNotNull null
+            val id = o["id"].text() ?: return@mapNotNull null
+            val cam = o["camera"].text() ?: return@mapNotNull null
+            val label = o["label"].text() ?: return@mapNotNull null
+            val start = o["start_time"].prim()?.doubleOrNull ?: return@mapNotNull null
+            val end = o["end_time"].prim()?.doubleOrNull
+            val data = o["data"].obj()
             val subLabel = when (val s = o["sub_label"]) {
                 is JsonPrimitive -> s.contentOrNull
-                is JsonArray -> s.firstOrNull()?.jsonPrimitive?.contentOrNull
+                is JsonArray -> s.firstOrNull().text()
                 else -> null
             }?.takeIf { it.isNotBlank() }
             val plate = when (val p = data?.get("recognized_license_plate")) {
                 is JsonPrimitive -> p.contentOrNull
-                is JsonArray -> p.firstOrNull()?.jsonPrimitive?.contentOrNull
+                is JsonArray -> p.firstOrNull().text()
                 else -> null
             }?.takeIf { it.isNotBlank() }
-            val boxNorm = data?.get("box")?.jsonArray?.mapNotNull { it.jsonPrimitive.floatOrNull }?.takeIf { it.size == 4 }
-            val desc = data?.get("description")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            val evZones = o["zones"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+            val boxNorm = data?.get("box").arr()?.mapNotNull { it.prim()?.floatOrNull }?.takeIf { it.size == 4 }
+            val desc = data?.get("description").text()?.takeIf { it.isNotBlank() }
+            val evZones = o["zones"].arr().texts()
             FrigateEvent(
                 id = id,
                 siteId = site.id,
@@ -561,9 +763,9 @@ object FrigateApi {
                 startTime = start,
                 endTime = end,
                 description = desc,
-                hasClip = o["has_clip"]?.jsonPrimitive?.booleanOrNull ?: true,
-                hasSnapshot = o["has_snapshot"]?.jsonPrimitive?.booleanOrNull ?: true,
-                retainIndefinitely = o["retain_indefinitely"]?.jsonPrimitive?.booleanOrNull ?: false,
+                hasClip = o["has_clip"].prim()?.booleanOrNull ?: true,
+                hasSnapshot = o["has_snapshot"].prim()?.booleanOrNull ?: true,
+                retainIndefinitely = o["retain_indefinitely"].prim()?.booleanOrNull ?: false,
                 zones = evZones,
             )
         }
@@ -573,12 +775,8 @@ object FrigateApi {
         withContext(Dispatchers.IO) {
             if (base(site).isBlank()) return@withContext false
             ensureLogin(site)
-            val url = "${base(site)}/api/events/$eventId/retain"
-            val req = if (retain) {
-                Request.Builder().url(url).post("".toRequestBody(jsonMedia)).build()
-            } else {
-                Request.Builder().url(url).delete().build()
-            }
+            val rb = Request.Builder().url("${base(site)}/api/events/$eventId/retain")
+            val req = if (retain) rb.post("".toRequestBody(jsonMedia)).build() else rb.delete().build()
             runCatching { NetworkClients.clientFor(site).newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
         }
 
@@ -625,20 +823,20 @@ object FrigateApi {
         val text = getText(site, "/api/stats") ?: return null
         val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
         val detectors = mutableMapOf<String, Double>()
-        root["detectors"]?.jsonObject?.forEach { (name, v) ->
-            v.jsonObject["inference_speed"]?.jsonPrimitive?.doubleOrNull?.let { detectors[name] = it }
+        root["detectors"].obj()?.forEach { (name, v) ->
+            v.obj()?.get("inference_speed").prim()?.doubleOrNull?.let { detectors[name] = it }
         }
-        val storageObj = root["service"]?.jsonObject?.get("storage")?.jsonObject
-        val recStorage = storageObj?.entries?.firstOrNull { it.key.contains("recordings") || it.key.contains("frigate") }?.value?.jsonObject
-            ?: storageObj?.values?.firstOrNull()?.jsonObject
-        val usedMb = recStorage?.get("used")?.jsonPrimitive?.doubleOrNull
-        val freeMb = recStorage?.get("free")?.jsonPrimitive?.doubleOrNull
-        val totalMb = recStorage?.get("total")?.jsonPrimitive?.doubleOrNull
+        val storageObj = root["service"].obj()?.get("storage").obj()
+        val recStorage = storageObj?.entries?.firstOrNull { it.key.contains("recordings") || it.key.contains("frigate") }?.value.obj()
+            ?: storageObj?.values?.firstOrNull().obj()
+        val usedMb = recStorage?.get("used").prim()?.doubleOrNull
+        val freeMb = recStorage?.get("free").prim()?.doubleOrNull
+        val totalMb = recStorage?.get("total").prim()?.doubleOrNull
 
         val camFps = mutableMapOf<String, Double>()
         val offline = mutableListOf<String>()
-        root["cameras"]?.jsonObject?.forEach { (cam, v) ->
-            val fps = v.jsonObject["camera_fps"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        root["cameras"].obj()?.forEach { (cam, v) ->
+            val fps = v.obj()?.get("camera_fps").prim()?.doubleOrNull ?: 0.0
             camFps[cam] = fps
             if (fps <= 0.01) offline.add(cam)
         }
@@ -669,7 +867,7 @@ object FrigateApi {
         "${base(site)}/api/$camera/start/$startSec/end/$endSec/clip.mp4"
 
     fun thumbnailUrl(site: SiteConfig, eventId: String): String =
-        "${base(site)}/api/events/$eventId/thumbnail.jpg"
+        NetworkClients.forImage("${base(site)}/api/events/$eventId/thumbnail.jpg", site)
 
     fun objectSnapshotUrl(site: SiteConfig, eventId: String): String =
         "${base(site)}/api/events/$eventId/snapshot.jpg?crop=1&bbox=0&height=600"
@@ -680,8 +878,11 @@ object FrigateApi {
     fun previewGifUrl(site: SiteConfig, camera: String, startSec: Long, endSec: Long): String =
         "${base(site)}/api/$camera/start/$startSec/end/$endSec/preview.gif"
 
-    fun latestSnapshotUrl(site: SiteConfig, camera: String): String =
-        "${base(site)}/api/$camera/latest.jpg"
+    /** Pass a [stamp] that changes to get past the picture cache. */
+    fun latestSnapshotUrl(site: SiteConfig, camera: String, height: Int? = null, stamp: Long? = null): String {
+        val query = listOfNotNull(height?.let { "h=$it" }, stamp?.let { "t=$it" }).joinToString("&")
+        return NetworkClients.forImage("${base(site)}/api/$camera/latest.jpg" + if (query.isEmpty()) "" else "?$query", site)
+    }
 
     suspend fun fetchSegments(
         site: SiteConfig,
@@ -700,9 +901,9 @@ object FrigateApi {
         val text = getText(site, "/api/$camera/recordings?after=$afterSec&before=$beforeSec") ?: return null
         val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return null
         val raw = arr.mapNotNull { el ->
-            val o = el.jsonObject
-            val s = o["start_time"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null
-            val e = o["end_time"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null
+            val o = el.obj() ?: return@mapNotNull null
+            val s = o["start_time"].prim()?.doubleOrNull ?: return@mapNotNull null
+            val e = o["end_time"].prim()?.doubleOrNull ?: return@mapNotNull null
             s to e
         }
         return clipSegments(raw, afterSec, beforeSec)
@@ -717,12 +918,12 @@ object FrigateApi {
         val text = getText(site, "/api/events?cameras=$camera&after=$afterSec&before=$beforeSec&limit=100") ?: return emptyList()
         val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return emptyList()
         return arr.mapNotNull { el ->
-            val o = el.jsonObject
-            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val cam = o["camera"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val label = o["label"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val start = o["start_time"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null
-            val end = o["end_time"]?.jsonPrimitive?.doubleOrNull
+            val o = el.obj() ?: return@mapNotNull null
+            val id = o["id"].text() ?: return@mapNotNull null
+            val cam = o["camera"].text() ?: return@mapNotNull null
+            val label = o["label"].text() ?: return@mapNotNull null
+            val start = o["start_time"].prim()?.doubleOrNull ?: return@mapNotNull null
+            val end = o["end_time"].prim()?.doubleOrNull
             FrigateEvent(id = id, siteId = site.id, camera = cam, label = label, startTime = start, endTime = end)
         }
     }
@@ -730,7 +931,7 @@ object FrigateApi {
     suspend fun fetchPtzPresets(site: SiteConfig, camera: String): List<String> {
         val text = getText(site, "/api/$camera/ptz/info") ?: return emptyList()
         val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return emptyList()
-        return obj["presets"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+        return obj["presets"].arr().texts()
     }
 
     /** Frigate only takes camera movement over its live socket. A move runs until `STOP` is sent. */
@@ -758,6 +959,7 @@ object FrigateApi {
         onClosed: () -> Unit,
         onEvent: ((eventId: String) -> Unit)? = null,
         registerForPtz: Boolean = true,
+        onOpened: () -> Unit = {},
     ): WebSocket? {
         val b = base(site)
         if (b.isBlank()) return null
@@ -766,15 +968,11 @@ object FrigateApi {
             b.startsWith("http://") -> "ws://" + b.removePrefix("http://") + "/ws"
             else -> "ws://$b/ws"
         }
-        val rb = Request.Builder().url(wsUrl)
-        val cookie = NetworkClients.cookieHeaderFor(wsUrl)
-        if (cookie.isNotBlank()) rb.header("Cookie", cookie)
-        NetworkClients.frigateTokenFor(wsUrl)?.let { rb.header("Authorization", "Bearer $it") }
-
         val tracker = ActivityTracker()
-        return NetworkClients.clientFor(site, streaming = true).newWebSocket(rb.build(), object : WebSocketListener() {
+        return NetworkClients.clientFor(site, streaming = true).newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (registerForPtz) liveSockets[site.id] = webSocket
+                onOpened()
                 // Frigate stays quiet about current activity until it is asked.
                 webSocket.send("""{"topic":"onConnect","payload":"","retain":false}""")
             }
@@ -806,38 +1004,38 @@ object FrigateApi {
         onEvent: ((eventId: String) -> Unit)? = null,
     ) {
         val root = json.parseToJsonElement(text).jsonObject
-        val topic = root["topic"]?.jsonPrimitive?.contentOrNull ?: return
+        val topic = root["topic"].text() ?: return
         val payload = (root["payload"] as? JsonPrimitive)?.contentOrNull ?: return
         val parts = topic.split('/')
         when {
             topic == "camera_activity" -> {
                 val cams = json.parseToJsonElement(payload).jsonObject
                 tracker.snapshot(cams.mapValues { (_, v) ->
-                    (v.jsonObject["objects"] as? JsonArray).orEmpty().mapIndexedNotNull { i, el ->
-                        val o = el.jsonObject
-                        val label = o["label"]?.jsonPrimitive?.contentOrNull ?: return@mapIndexedNotNull null
-                        val id = o["id"]?.jsonPrimitive?.contentOrNull ?: "$label-$i"
-                        Triple(id, label, o["stationary"]?.jsonPrimitive?.booleanOrNull ?: false)
+                    (v.obj()?.get("objects") as? JsonArray).orEmpty().mapIndexedNotNull { i, el ->
+                        val o = el.obj() ?: return@mapIndexedNotNull null
+                        val label = o["label"].text() ?: return@mapIndexedNotNull null
+                        val id = o["id"].text() ?: "$label-$i"
+                        Triple(id, label, o["stationary"].prim()?.booleanOrNull ?: false)
                     }
                 })
                 for ((cam, v) in cams) {
-                    val cfg = v.jsonObject["config"] as? JsonObject ?: continue
+                    val cfg = v.obj()?.get("config") as? JsonObject ?: continue
                     for ((key, feature) in listOf("detect" to "detect", "record" to "recordings", "snapshots" to "snapshots")) {
-                        cfg[key]?.jsonPrimitive?.booleanOrNull?.let { onFeature(cam, feature, it) }
+                        cfg[key].prim()?.booleanOrNull?.let { onFeature(cam, feature, it) }
                     }
                 }
                 onActivity(tracker.moving())
             }
             topic == "events" -> {
                 val ev = json.parseToJsonElement(payload).jsonObject
-                val after = ev["after"]?.jsonObject ?: return
-                val id = after["id"]?.jsonPrimitive?.contentOrNull ?: return
+                val after = ev["after"].obj() ?: return
+                val id = after["id"].text() ?: return
                 tracker.event(
-                    type = ev["type"]?.jsonPrimitive?.contentOrNull ?: return,
-                    camera = after["camera"]?.jsonPrimitive?.contentOrNull ?: return,
+                    type = ev["type"].text() ?: return,
+                    camera = after["camera"].text() ?: return,
                     id = id,
-                    label = after["label"]?.jsonPrimitive?.contentOrNull ?: return,
-                    stationary = after["stationary"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    label = after["label"].text() ?: return,
+                    stationary = after["stationary"].prim()?.booleanOrNull ?: false,
                 )
                 onActivity(tracker.moving())
                 onEvent?.invoke(id)
@@ -852,24 +1050,30 @@ object HomeAssistantApi {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val resolvedHaBases = TtlCache<String, String>(ttlMs = 5 * 60_000L)
+    private val problems = ConcurrentHashMap<String, String>()
+    private val badCerts = ConcurrentHashMap<String, String>()
 
     fun clearResolvedHosts() {
         resolvedHaBases.clear()
+        problems.clear()
+        badCerts.clear()
     }
 
-    private fun cleanUrl(url: String): String = url.trim().trimEnd('/')
+    /** Why Home Assistant can't be used, when it's something to put right in Settings. */
+    fun problemWith(siteId: String): String? = problems[siteId]
 
-    private fun localHaCandidates(site: SiteConfig): List<String> =
-        expandHomeAssistantCandidates(site.haUrl, isExternal = false)
+    private fun usable(site: SiteConfig, raw: String): List<String> =
+        expandHomeAssistantCandidates(raw).filter { it.toHttpUrlOrNull()?.let(site::mayLogInTo) == true }
 
-    private fun externalHaCandidates(site: SiteConfig): List<String> =
-        expandHomeAssistantCandidates(site.haExternalUrl, isExternal = true)
+    private fun localHaCandidates(site: SiteConfig): List<String> = usable(site, site.haUrl)
 
-    private fun allHaCandidates(site: SiteConfig): List<String> =
-        (localHaCandidates(site) + externalHaCandidates(site)).distinct()
+    private fun externalHaCandidates(site: SiteConfig): List<String> = usable(site, site.haExternalUrl)
+
+    /** Every address Home Assistant may be asked at, best first. */
+    fun candidates(site: SiteConfig): List<String> = (localHaCandidates(site) + externalHaCandidates(site)).distinct()
 
     fun effectiveHaBase(site: SiteConfig): String {
-        val all = allHaCandidates(site)
+        val all = candidates(site)
         val cached = resolvedHaBases.getEvenStale(site.id)
         if (cached != null && cached in all) return cached
         return all.firstOrNull().orEmpty()
@@ -880,22 +1084,26 @@ object HomeAssistantApi {
         return base.lowercase().contains("nabu.casa") || base in externalHaCandidates(site)
     }
 
+    /** Finds the first address that answers. The access token stays out of it: any device could be listening there. */
     private suspend fun probeFirstReachableHa(site: SiteConfig, candidates: List<String>): String? = coroutineScope {
-        if (candidates.isEmpty()) return@coroutineScope null
-        val results = candidates.map { candidate ->
-            async(Dispatchers.IO) {
-                val probeClient = NetworkClients.haClientFor(site, candidate).newBuilder()
-                    .connectTimeout(2000, TimeUnit.MILLISECONDS)
-                    .readTimeout(2500, TimeUnit.MILLISECONDS)
-                    .build()
-                val ok = runCatching {
-                    val req = buildHaReqBuilder(site, "$candidate/api/").get().build()
-                    probeClient.newCall(req).execute().use { it.code in 200..499 }
-                }.getOrDefault(false)
-                if (ok) candidate else null
-            }
-        }.map { it.await() }
-        results.firstOrNull { it != null }
+        val client = NetworkClients.probeClientFor(site)
+        val results = candidates.map { async(Dispatchers.IO) { runCatching { NetworkClients.answers(client, "$it/api/") } } }.awaitAll()
+        likeliest(candidates.filterIndexed { i, _ -> results[i].exceptionOrNull()?.let(::isCertificateProblem) == true }, 8123)
+            ?.let { badCerts.putIfAbsent(site.id, it) }
+        results.indexOfFirst { it.getOrDefault(false) }.let(candidates::getOrNull)
+    }
+
+    private suspend fun explainFailure(site: SiteConfig) {
+        val typed = listOf(site.haUrl, site.haExternalUrl)
+        val blocked = typed.flatMap(::expandHomeAssistantCandidates) - candidates(site).toSet()
+        val bad = typed.firstNotNullOfOrNull(::addressProblem)
+        when {
+            bad != null -> problems[site.id] = bad
+            badCerts.containsKey(site.id) -> problems[site.id] = BAD_CERT
+            blocked.isEmpty() -> {}
+            blocked.none { isLanHost(it.toHttpUrlOrNull()?.host) } -> problems[site.id] = NEEDS_HTTPS
+            probeFirstReachableHa(site, blocked.filter { isLanHost(it.toHttpUrlOrNull()?.host) }) != null -> problems[site.id] = HTTP_NOT_ALLOWED
+        }
     }
 
     /**
@@ -906,8 +1114,11 @@ object HomeAssistantApi {
         val local = localHaCandidates(site)
         val ext = externalHaCandidates(site)
         val all = (local + ext).distinct()
-        if (all.isEmpty()) return@withContext ""
-        if (all.size == 1) {
+        if (all.isEmpty()) {
+            explainFailure(site)
+            return@withContext ""
+        }
+        if (all.size == 1 && listOf(site.haUrl, site.haExternalUrl).flatMap(::expandHomeAssistantCandidates).distinct().size == 1) {
             resolvedHaBases.put(site.id, all.first())
             return@withContext all.first()
         }
@@ -915,9 +1126,11 @@ object HomeAssistantApi {
             val cached = resolvedHaBases.getIfFresh(site.id)
             if (cached != null && cached in all) return@withContext cached
         }
-        val chosen = probeFirstReachableHa(site, local)
-            ?: probeFirstReachableHa(site, ext)
-            ?: all.first()
+        problems.remove(site.id)
+        badCerts.remove(site.id)
+        val found = probeFirstReachableHa(site, local) ?: probeFirstReachableHa(site, ext)
+        if (found == null) explainFailure(site) else problems.remove(site.id)
+        val chosen = found ?: all.first()
         resolvedHaBases.put(site.id, chosen)
         chosen
     }
@@ -949,27 +1162,20 @@ object HomeAssistantApi {
             val camSirens = camSirenDefs.mapNotNull { (camId, d) -> d.await()?.let { camId to it } }.toMap()
             previous.copy(
                 connected = alarms != null || flood != null || indoor != null || lock != null || secondLock != null || panel != null || camLights.isNotEmpty() || camSirens.isNotEmpty(),
-                alarmsOn = alarms ?: previous.alarmsOn,
-                floodlightsOn = flood ?: previous.floodlightsOn,
-                indoorLightsOn = indoor ?: previous.indoorLightsOn,
+                alarmsOn = alarms,
+                floodlightsOn = flood,
+                indoorLightsOn = indoor,
                 lockLocked = lock,
                 secondLockLocked = secondLock,
-                cameraLightsOn = previous.cameraLightsOn + camLights,
-                cameraSirensOn = previous.cameraSirensOn + camSirens,
-                alarmPanelState = panel ?: previous.alarmPanelState,
+                cameraLightsOn = camLights,
+                cameraSirensOn = camSirens,
+                alarmPanelState = panel,
             )
         }
 
     private fun buildHaReqBuilder(site: SiteConfig, url: String): Request.Builder {
         val rb = Request.Builder().url(url)
-        site.haCustomHeaders.forEach { h ->
-            val k = h.key.trim()
-            val v = h.value.trim()
-            if (k.isNotEmpty() && v.isNotEmpty()) rb.header(k, v)
-        }
-        if (site.haToken.isNotBlank()) {
-            rb.header("Authorization", "Bearer ${site.haToken.trim()}")
-        }
+        rb.addHeaders(site.haCustomHeaders + CustomHeader("Authorization", "Bearer ${site.haToken.trim()}"))
         return rb
     }
 
@@ -983,11 +1189,20 @@ object HomeAssistantApi {
         if (!site.hasHaConfigured()) {
             return@withContext Result.failure(IllegalStateException("Enter Home Assistant hostname/URL & Long-Lived Token"))
         }
+        (site.haCustomHeaders + CustomHeader("Authorization", site.haToken)).firstNotNullOfOrNull(::headerProblem)?.let {
+            return@withContext Result.failure(IllegalStateException(it))
+        }
+        // The Home screen may have noted a problem that has just been put right.
+        problems.remove(site.id)
+        badCerts.remove(site.id)
         val active = resolveActiveHaBase(site, force = true)
-        if (active.isBlank()) return@withContext Result.failure(IllegalStateException("No Home Assistant URL configured"))
-        val req = buildHaReqBuilder(site, "$active/api/").get().build()
+        problems[site.id]?.let {
+            return@withContext Result.failure(if (it == BAD_CERT) CertificateNotTrusted(badCerts[site.id] ?: active) else IllegalStateException(it))
+        }
+        if (active.isBlank()) return@withContext Result.failure(IllegalStateException(NEEDS_HTTPS))
         runCatching {
-            NetworkClients.haClientFor(site, active).newCall(req).execute().use { resp ->
+            val req = buildHaReqBuilder(site, "$active/api/").get().build()
+            NetworkClients.haClientFor(site).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val hint = when (resp.code) {
                         401 -> " (check Long-Lived Access Token)"
@@ -997,13 +1212,13 @@ object HomeAssistantApi {
                     error("HTTP ${resp.code}$hint")
                 }
                 val via = when {
-                    active.lowercase().contains("nabu.casa") -> "Home Assistant Cloud (Nabu Casa)"
-                    active in externalHaCandidates(site) -> "External HA Proxy"
+                    active.lowercase().contains("nabu.casa") -> "Home Assistant Link (Nabu Casa)"
+                    active in externalHaCandidates(site) -> "External Home Assistant Proxy"
                     else -> "Local Home Assistant"
                 }
                 "Connected via $via ($active)"
             }
-        }
+        }.recoverCatching { throw if (isCertificateProblem(it)) CertificateNotTrusted(active) else it }
     }
 
     suspend fun getState(site: SiteConfig, entityId: String): String? =
@@ -1012,15 +1227,18 @@ object HomeAssistantApi {
             fun callOn(baseUrl: String): String? {
                 val url = "$baseUrl/api/states/${entityId.trim()}"
                 val req = buildHaReqBuilder(site, url).get().build()
-                return NetworkClients.haClientFor(site, baseUrl).newCall(req).execute().use { resp ->
+                return NetworkClients.haClientFor(site).newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val body = resp.body?.string() ?: return@use null
-                    json.parseToJsonElement(body).jsonObject["state"]?.jsonPrimitive?.contentOrNull
+                    json.parseToJsonElement(body).jsonObject["state"].text()
                 }
             }
             val cur = effectiveHaBase(site)
-            val primary = runCatching { callOn(cur) }.getOrNull()
-            if (primary != null) return@withContext primary
+            val primary = runCatching { callOn(cur) }.onFailure { if (isCertificateProblem(it)) problems[site.id] = BAD_CERT }.getOrNull()
+            if (primary != null) {
+                problems.remove(site.id)
+                return@withContext primary
+            }
             val alt = altHaBase(site, cur)
             if (alt.isNotBlank() && alt != cur) {
                 val fallback = runCatching { callOn(alt) }.getOrNull()
@@ -1032,9 +1250,27 @@ object HomeAssistantApi {
             null
         }
 
+    /** Null when it isn't known. A siren that Home Assistant has lost touch with is not "off". */
     suspend fun getBoolean(site: SiteConfig, entityId: String): Boolean? =
-        getState(site, entityId)?.let { it == "on" }
+        getState(site, entityId)?.takeIf { it != "unavailable" && it != "unknown" }?.let { it == "on" }
 
+    /** Notes when it starts to go out, and won't be sent twice: OkHttp repeats an ordinary body on a new connection. */
+    private class CommandBody(private val text: String) : RequestBody() {
+        @Volatile var sent = false
+        override fun contentType() = jsonMedia
+        override fun contentLength() = text.encodeToByteArray().size.toLong()
+        override fun isOneShot() = true
+        override fun writeTo(sink: BufferedSink) {
+            sent = true
+            sink.writeUtf8(text)
+        }
+    }
+
+    /**
+     * Runs a Home Assistant service. These move doors and sound sirens, so a command that may have
+     * arrived is never sent again: that would open a garage door that has just closed. The other
+     * address is only tried when nothing was sent to the first.
+     */
     suspend fun callService(
         site: SiteConfig,
         domain: String,
@@ -1044,27 +1280,26 @@ object HomeAssistantApi {
         if (!site.hasHaConfigured()) {
             return@withContext Result.failure(IllegalStateException("Home Assistant not configured"))
         }
-        fun callOn(baseUrl: String): Result<Unit> = runCatching {
-            val url = "$baseUrl/api/services/$domain/$service"
-            val req = buildHaReqBuilder(site, url)
-                .post(data.toString().toRequestBody(jsonMedia))
-                .build()
-            NetworkClients.haClientFor(site, baseUrl).newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HA answered ${resp.code}")
+        val first = resolveActiveHaBase(site)
+        var failure: Throwable = IllegalStateException(problems[site.id] ?: "Can't reach Home Assistant")
+        for (baseUrl in listOf(first, altHaBase(site, first)).filter { it.isNotBlank() }.distinct()) {
+            val body = CommandBody(data.toString())
+            val result = runCatching {
+                val req = buildHaReqBuilder(site, "$baseUrl/api/services/$domain/$service").post(body).build()
+                NetworkClients.haClientFor(site).newCall(req).execute().use { resp ->
+                    // A proxy gave up waiting. Home Assistant may still be at it.
+                    if (resp.code in setOf(502, 504)) throw OutcomeUnknown()
+                    if (!resp.isSuccessful) error("Home Assistant answered ${resp.code}")
+                }
             }
-        }
-        val cur = effectiveHaBase(site)
-        val first = callOn(cur)
-        if (first.isSuccess) return@withContext first
-        val alt = altHaBase(site, cur)
-        if (alt.isNotBlank() && alt != cur) {
-            val second = callOn(alt)
-            if (second.isSuccess) {
-                resolvedHaBases.put(site.id, alt)
-                return@withContext second
+            if (result.isSuccess) {
+                resolvedHaBases.put(site.id, baseUrl)
+                return@withContext result
             }
+            failure = result.exceptionOrNull()!!
+            if (body.sent) return@withContext Result.failure(if (failure is IOException) OutcomeUnknown() else failure)
         }
-        first
+        Result.failure(failure)
     }
 
     suspend fun setToggleEntity(site: SiteConfig, entityId: String, on: Boolean): Result<Unit> {

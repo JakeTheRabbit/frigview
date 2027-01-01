@@ -12,13 +12,18 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.WebSocket
 
 class AlertMonitorService : Service() {
@@ -26,119 +31,149 @@ class AlertMonitorService : Service() {
     private val seen = SeenEvents()
     private val alerted = mutableSetOf<String>()
     private var pollJob: Job? = null
-    private val monitorSockets = ConcurrentHashMap<String, WebSocket>()
-    private val siteBackoffs = ConcurrentHashMap<String, AdaptiveBackoff>()
-    private val pendingChecks = ConcurrentHashMap<String, Job>()
-    private val bootEpochSec = System.currentTimeMillis() / 1000.0
+    private class Open(val site: SiteConfig, val socket: WebSocket)
 
-    override fun onCreate() {
-        super.onCreate()
+    private val monitorSockets = ConcurrentHashMap<String, Open>()
+    private val socketRetries = ConcurrentHashMap<String, Retry>()
+    private val siteRetries = ConcurrentHashMap<String, Retry>()
+    private val waitingChecks = ConcurrentHashMap.newKeySet<String>()
+    private val checkLocks = ConcurrentHashMap<String, Mutex>()
+
+    /** When each server last answered. Not saved: after a restart one extra look does no harm. */
+    private val lastChecked = ConcurrentHashMap<String, Double>()
+
+    /** What stops a server from alerting, in words for the user. */
+    private val troubles = ConcurrentHashMap<String, String>()
+    private var shownStatus = ""
+
+    /** Alerts from before a restart are not news. */
+    private fun rememberHandled() {
         SettingsRepository.settings.value.pendingAlerts.forEach { a ->
             val key = "${a.siteId}:${a.eventId ?: return@forEach}"
-            seen.needsLook(key, a.plate, null)
-            seen.markJudged(key)
+            seen.remember(key, a.plate, judged = true)
             alerted.add(key)
         }
-        pruneOldThumbs()
+        SettingsRepository.settings.value.alertProgress.forEach { (siteId, progress) ->
+            progress.recent.forEach { seen.remember("$siteId:$it", null, judged = false) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_MONITOR_ID, buildMonitorNotification())
+        startForeground(NOTIF_MONITOR_ID, buildMonitorNotification(shownStatus.ifEmpty { WATCHING }))
         if (pollJob?.isActive != true) pollJob = scope.launch { monitorLoop() }
         if (intent?.action == ACTION_SEND_AGAIN) scope.launch { sendAgain() }
         return START_STICKY
     }
 
-    private fun pruneOldThumbs() {
-        scope.launch {
-            val cutoff = System.currentTimeMillis() - 7L * 86_400_000L
-            runCatching {
-                SettingsRepository.alertThumbsDir().listFiles()?.forEach { f ->
-                    if (f.lastModified() < cutoff) f.delete()
-                }
-            }
-        }
-    }
-
     /**
      * Event-driven WebSocket monitor: keeps 1 lightweight /ws per monitored site for instant
      * sub-second alert delivery with ~12x fewer HTTP radio wakeups than 5s polling.
-     * Falls back to bounded exponential backoff only for unreachable/offline sites.
+     * Servers that can't be reached are tried less and less often, up to once a minute.
      */
     private suspend fun monitorLoop() {
+        while (!SettingsRepository.unlock()) {
+            showStatus(CANT_UNLOCK)
+            delay(15_000)
+        }
+        rememberHandled()
+        var tidiedAt = 0L
         while (currentCoroutineContext().isActive) {
+            if (tidiedAt == 0L || SystemClock.elapsedRealtime() - tidiedAt > 3_600_000L) {
+                tidiedAt = SystemClock.elapsedRealtime()
+                runCatching { SettingsRepository.tidyAlertPictures() }
+            }
             val s = SettingsRepository.settings.value
-            val prefs = s.notifPrefs
-            val activeIds = if (prefs.enabled && shouldMonitorNow(s)) {
-                s.sites.filter { it.notificationsEnabled && it.hasAnyUrl() }.map { it.id }.toSet()
-            } else emptySet()
-
-            // Close sockets for sites no longer monitored or during quiet/snooze windows.
-            monitorSockets.keys.filterNot { it in activeIds }.forEach { id ->
-                monitorSockets.remove(id)?.close(1000, "idle")
+            val active = if (!s.notifPrefs.enabled) emptyList() else s.sites.filter {
+                it.notificationsEnabled && it.hasAnyUrl() && s.alertsWantedSince(lastChecked[it.id] ?: 0.0, nowSec()) { at -> hourAt((at * 1000).toLong()) }
             }
 
-            if (activeIds.isNotEmpty()) {
-                for (site in s.sites) {
-                    if (site.id !in activeIds) continue
+            // Close sockets for sites no longer monitored, changed in Settings, or during quiet/snooze windows.
+            monitorSockets.forEach { (id, open) ->
+                if (open.site !in active && monitorSockets.remove(id, open)) open.socket.close(1000, "idle")
+            }
+            troubles.keys.retainAll(active.map { it.id }.toSet())
+
+            for (site in active) {
+                val retry = siteRetries.getOrPut(site.id) { Retry(10_000L, 60_000L, SystemClock::elapsedRealtime) }
+                if (!retry.due()) continue
+                // Gentle 60s safety reconcile catches anything missed across brief socket drops.
+                val answered = try {
+                    checkSite(site.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (answered) {
+                    retry.worked()
                     ensureMonitorSocket(site)
-                    // Gentle 60s safety reconcile catches anything missed across brief socket drops.
-                    runCatching { checkSite(site, prefs) }.onFailure { if (it is CancellationException) throw it }
-                }
-                val anySocketDown = activeIds.any { !monitorSockets.containsKey(it) }
-                val waitMs = if (!anySocketDown) {
-                    60_000L
                 } else {
-                    prefs.pollIntervalSecs.coerceIn(10, 60) * 1000L
+                    retry.failed()
+                    troubles[site.id] = "Can't reach ${site.name}, so it can't alert you"
                 }
-                delay(waitMs)
-            } else {
-                // Quiet hours / snoozed / trusted Wi-Fi: sleep cleanly for 30s without touching the radio.
-                delay(30_000L)
             }
+            showStatus(if (active.isEmpty()) "Quiet for now" else active.firstNotNullOfOrNull { troubles[it.id] } ?: WATCHING)
+            delay(
+                when {
+                    // Quiet hours or snoozed: sleep cleanly for 30s without touching the radio.
+                    active.isEmpty() -> 30_000L
+                    active.all { monitorSockets.containsKey(it.id) } -> 60_000L
+                    else -> s.notifPrefs.pollIntervalSecs.coerceIn(10, 60) * 1000L
+                }
+            )
         }
     }
 
+    private fun nowSec() = System.currentTimeMillis() / 1000.0
+
+    private fun wantedNow(s: AppSettings) = s.alertsWantedAt(nowSec(), hourAt(System.currentTimeMillis()))
+
+    private fun hourAt(ms: Long) = Calendar.getInstance().apply { timeInMillis = ms }.get(Calendar.HOUR_OF_DAY)
+
+    private fun showStatus(text: String) {
+        if (text == shownStatus) return
+        shownStatus = text
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_MONITOR_ID, buildMonitorNotification(text))
+    }
+
+    /** Only called from [monitorLoop], so there is never a second one for the same site. */
     private suspend fun ensureMonitorSocket(site: SiteConfig) {
-        if (monitorSockets.containsKey(site.id)) return
+        val retry = socketRetries.getOrPut(site.id) { Retry(10_000L, 60_000L, SystemClock::elapsedRealtime) }
+        if (monitorSockets.containsKey(site.id) || !retry.due()) return
         FrigateApi.resolveActiveBase(site)
         FrigateApi.ensureLogin(site)
-        var ws: WebSocket? = null
-        ws = FrigateApi.openLiveSocket(
+        val dropped = AtomicBoolean(false)
+        val ws = FrigateApi.openLiveSocket(
             site = site,
             onActivity = {},
             onFeature = { _, _, _ -> },
             onEvent = { triggerSiteCheck(site.id) },
             registerForPtz = false,
-            onClosed = {
-                if (ws != null) monitorSockets.remove(site.id, ws)
-                val backoff = siteBackoffs.getOrPut(site.id) { AdaptiveBackoff(10_000L, 60_000L) }
-                val wait = backoff.nextDelayMs()
-                scope.launch {
-                    delay(wait)
-                    val cur = SettingsRepository.settings.value
-                    val latestSite = cur.siteById(site.id)
-                    if (latestSite != null && cur.notifPrefs.enabled && latestSite.notificationsEnabled && shouldMonitorNow(cur)) {
-                        ensureMonitorSocket(latestSite)
-                    }
-                }
+            onOpened = {
+                retry.worked()
+                triggerSiteCheck(site.id)
             },
-        )
-        if (ws != null) {
-            monitorSockets[site.id] = ws
-            siteBackoffs[site.id]?.reset()
-        }
+            onClosed = {
+                dropped.set(true)
+                retry.failed()
+                monitorSockets.computeIfPresent(site.id) { _, open -> open.takeIf { it.site != site } }
+            },
+        ) ?: return
+        val open = Open(site, ws)
+        monitorSockets[site.id] = open
+        if (dropped.get()) monitorSockets.remove(site.id, open)
     }
 
+    /** Several messages in a row become one check. One that comes in while a check runs gets a new check after it. */
     private fun triggerSiteCheck(siteId: String) {
-        // Coalesce bursty WS event updates within 450ms into a single fast /api/events check.
-        if (pendingChecks[siteId]?.isActive == true) return
-        pendingChecks[siteId] = scope.launch {
+        if (!waitingChecks.add(siteId)) return
+        scope.launch {
             delay(450)
+            waitingChecks.remove(siteId)
             val s = SettingsRepository.settings.value
             val site = s.siteById(siteId) ?: return@launch
-            if (s.notifPrefs.enabled && site.notificationsEnabled && shouldMonitorNow(s)) {
-                runCatching { checkSite(site, s.notifPrefs) }
+            if (s.notifPrefs.enabled && site.notificationsEnabled && wantedNow(s)) {
+                runCatching { checkSite(siteId) }
             }
         }
     }
@@ -146,10 +181,10 @@ class AlertMonitorService : Service() {
     /** The latest alert once more, sound and all, to see that alerts get through. */
     private suspend fun sendAgain() {
         val s = SettingsRepository.settings.value
-        val waiting = s.pendingAlerts.maxByOrNull { it.timestampSec }
-        val site = s.sites.firstOrNull { it.id == waiting?.siteId } ?: s.activeSite()
+        val waiting = s.alertToReplay()
+        val site = waiting?.first ?: s.activeSite()
         FrigateApi.resolveActiveBase(site)
-        val alert = waiting ?: latestEvent(site, s.notifPrefs) ?: return
+        val alert = waiting?.second ?: latestEvent(site, s.notifPrefs) ?: return
         val picture = alert.eventId?.let { FrigateApi.fetchBytes(site, FrigateApi.objectSnapshotUrl(site, it)) }?.let(::decode)
             ?: alert.thumbPath?.let { BitmapFactory.decodeFile(it) }
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(alert.id.hashCode())
@@ -159,8 +194,8 @@ class AlertMonitorService : Service() {
 
     /** For when every alert has been dealt with already. */
     private suspend fun latestEvent(site: SiteConfig, prefs: NotificationPrefs): PendingAlert? {
-        val cams = if (prefs.outdoorOnly) site.outdoorCameras else emptyList()
-        val ev = runCatching { FrigateApi.fetchRecentEvents(site, cams, limit = 15) }.getOrNull()?.maxByOrNull { it.startTime } ?: return null
+        val cams = if (prefs.outdoorOnly) FrigateApi.outdoorCameras(site)?.ifEmpty { null } ?: return null else emptyList()
+        val ev = FrigateApi.fetchRecentEvents(site, cams, limit = 15).maxByOrNull { it.startTime } ?: return null
         return PendingAlert(
             id = "${site.id}-${ev.id.replace('.', '_')}",
             siteId = site.id,
@@ -173,32 +208,54 @@ class AlertMonitorService : Service() {
         )
     }
 
-    private fun shouldMonitorNow(s: AppSettings): Boolean {
+    /** Looks at everything new at one site. False if Frigate didn't answer. */
+    private suspend fun checkSite(siteId: String): Boolean = checkLocks.getOrPut(siteId) { Mutex() }.withLock {
+        val s = SettingsRepository.settings.value
+        val site = s.siteById(siteId) ?: return@withLock true
         val prefs = s.notifPrefs
-        val nowSec = System.currentTimeMillis() / 1000L
-        if (prefs.snoozeUntilEpochSec > nowSec) return false
-        if (prefs.autoMuteOnTrustedWifi && prefs.trustedWifiSsids.isNotEmpty()) {
-            val ssid = WifiSsidHelper.currentSsid(this)
-            if (ssid != null && prefs.trustedWifiSsids.any { it.equals(ssid, ignoreCase = true) }) {
-                return false
-            }
+        val cams = if (prefs.outdoorOnly) FrigateApi.outdoorCameras(site) ?: return@withLock false else emptyList()
+        if (prefs.outdoorOnly && cams.isEmpty()) {
+            troubles[siteId] = "No alerts from ${site.name}: choose its outdoor cameras in Settings"
+            return@withLock true
         }
-        if (!prefs.nightModeOnly) return true
-        if (s.securityMode == SecurityMode.NIGHT) return true
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        return if (prefs.nightStartHour > prefs.nightEndHour) {
-            hour >= prefs.nightStartHour || hour < prefs.nightEndHour
+        val asOf = nowSec()
+        val was = s.alertProgress[siteId]
+        suspend fun since(progress: AlertProgress) = eventsSince(progress, asOf) { after, before, limit ->
+            FrigateApi.searchEventsOrNull(site, cams, afterSec = after, beforeSec = before, limit = limit)
+        }
+        if (was == null || was.startedAt != null) {
+            // Just switched on. What happened before that is not news.
+            val start = was?.startedAt ?: asOf
+            val latest = FrigateApi.searchEventsOrNull(site, cams, limit = 100) ?: return@withLock false
+            val new = if (latest.none { it.startTime >= start }) emptyList()
+            else (since(AlertProgress(start)) ?: return@withLock false).filter { it.startTime >= start }
+            troubles.remove(siteId)
+            latest.filter { it.startTime < start }.forEach { seen.needsLook("$siteId:${it.id}", it.plate, it.subLabel) }
+            alertOn(site, prefs, new)
+            saveProgress(siteId, was, AlertProgress(0.0).after((latest + new).distinctBy { it.id }))
         } else {
-            hour in prefs.nightStartHour until prefs.nightEndHour
+            val events = since(was) ?: return@withLock false
+            troubles.remove(siteId)
+            alertOn(site, prefs, events)
+            saveProgress(siteId, was, was.after(events))
+        }
+        lastChecked[siteId] = asOf
+        true
+    }
+
+    /** Unless the settings were changed during the check, which starts the counting again. */
+    private fun saveProgress(siteId: String, was: AlertProgress?, now: AlertProgress) {
+        SettingsRepository.update {
+            if (it.siteById(siteId) == null || it.alertProgress[siteId] != was) it
+            else it.copy(alertProgress = it.alertProgress + (siteId to now))
         }
     }
 
-    private suspend fun checkSite(site: SiteConfig, prefs: NotificationPrefs) {
-        val cams = if (prefs.outdoorOnly && site.outdoorCameras.isNotEmpty()) site.outdoorCameras else emptyList()
-        val events = runCatching { FrigateApi.fetchRecentEvents(site, cams, limit = 15) }.getOrDefault(emptyList())
+    private suspend fun alertOn(site: SiteConfig, prefs: NotificationPrefs, events: List<FrigateEvent>) {
+        class News(val ev: FrigateEvent, val known: KnownEntityMatch?, val isUpdate: Boolean)
 
+        val news = mutableListOf<News>()
         for (ev in events) {
-            if (ev.startTime < bootEpochSec - 8.0) continue
             val key = "${site.id}:${ev.id}"
             if (!seen.needsLook(key, ev.plate, ev.subLabel)) continue
             // Seen before: Frigate has since read a plate or put a name to it, so decide again.
@@ -206,9 +263,10 @@ class AlertMonitorService : Service() {
             val camKey = "${site.id}:${ev.camera}"
             if (prefs.mutedCameras.contains(camKey)) continue
             if (prefs.silenced(camKey, ev.startTime)) continue
+            if (!SettingsRepository.settings.value.alertsWantedAt(ev.startTime, hourAt((ev.startTime * 1000).toLong()))) continue
 
             val isPerson = ev.label == "person"
-            val isVehicle = ev.label in setOf("car", "truck", "motorcycle")
+            val isVehicle = ev.label in VEHICLES
             val wants = (isPerson && prefs.peopleEnabled) ||
                 (isVehicle && prefs.vehiclesEnabled) ||
                 (!isPerson && !isVehicle && prefs.otherObjectsEnabled)
@@ -226,7 +284,6 @@ class AlertMonitorService : Service() {
                     isPerson = isPerson,
                     plate = ev.plate,
                     subLabel = ev.subLabel,
-                    description = ev.description,
                     boxNorm = ev.boxNorm,
                 )
             } else null
@@ -241,10 +298,21 @@ class AlertMonitorService : Service() {
             // The user already dismissed this one, so a late plate must not bring it back.
             if (isUpdate && key in alerted && !existing) continue
             alerted.add(key)
+            news += News(ev, knownMatch, isUpdate)
+        }
+
+        news.forEachIndexed { i, n ->
+            val ev = n.ev
+            val knownMatch = n.known
+            val alertId = "${site.id}-${ev.id.replace('.', '_')}"
+            val isPerson = ev.label == "person"
+            val isVehicle = ev.label in VEHICLES
+            // After a long break only the latest ones ring. The rest go straight to the Review tab.
+            val rings = n.isUpdate || i >= news.size - MAX_AT_ONCE
 
             val thumbBytes = FrigateApi.fetchBytes(site, FrigateApi.thumbnailUrl(site, ev.id))
             // A sharp cut-out of what was seen. Cameras with snapshots turned off only have the thumbnail.
-            val picture: Bitmap? = (FrigateApi.fetchBytes(site, FrigateApi.objectSnapshotUrl(site, ev.id))?.let(::decode)) ?: thumbBytes?.let(::decode)
+            val picture: Bitmap? = if (!rings) null else (FrigateApi.fetchBytes(site, FrigateApi.objectSnapshotUrl(site, ev.id))?.let(::decode)) ?: thumbBytes?.let(::decode)
             var thumbPath: String? = null
             if (thumbBytes != null) {
                 val dest = File(SettingsRepository.alertThumbsDir(), "$alertId.jpg")
@@ -279,11 +347,14 @@ class AlertMonitorService : Service() {
             )
 
             SettingsRepository.update { cur ->
-                cur.copy(pendingAlerts = (listOf(pending) + cur.pendingAlerts.filterNot { it.id == alertId }).take(80))
+                // The server may have been removed in the meantime.
+                if (cur.siteById(site.id) == null) cur
+                else cur.copy(pendingAlerts = (listOf(pending) + cur.pendingAlerts.filterNot { it.id == alertId }).take(80))
             }
 
+            if (!rings || SettingsRepository.settings.value.siteById(site.id) == null) return@forEachIndexed
             postAlertNotification(site, pending, picture, prefs)
-            if (!isUpdate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) scope.launch { addMovingClip(site, pending, picture, prefs) }
+            if (!n.isUpdate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) scope.launch { addMovingClip(site, pending, picture, prefs) }
         }
     }
 
@@ -291,6 +362,7 @@ class AlertMonitorService : Service() {
 
     /** Swaps the still for a short moving clip once there is something to show, without making a sound again. */
     private suspend fun addMovingClip(site: SiteConfig, alert: PendingAlert, picture: Bitmap?, prefs: NotificationPrefs) {
+        if (SettingsRepository.settings.value.biometricLockEnabled) return
         if (System.currentTimeMillis() / 1000L - alert.timestampSec < 60L) delay(CLIP_DELAY_MS)
         // Frigate saves recordings in pieces, so the last seconds can take a little longer to turn up.
         var clip = recordedClip(site, alert)
@@ -299,7 +371,6 @@ class AlertMonitorService : Service() {
             clip = recordedClip(site, alert) ?: previewClip(site, alert) ?: return
         }
         val dir = SettingsRepository.alertThumbsDir()
-        dir.listFiles { f -> f.name.startsWith(CLIP_PREFIX) && f.lastModified() < System.currentTimeMillis() - 86_400_000L }?.forEach { it.delete() }
         val file = File(dir, "$CLIP_PREFIX${alert.id}")
         file.writeBytes(clip)
         // Gone, or showing the choice of how long to silence: leave it be.
@@ -353,7 +424,14 @@ class AlertMonitorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val channelId = if (prefs.gentleSound) CHANNEL_ALERTS_GENTLE else CHANNEL_ALERTS_SILENT
+        val channelId = alertChannel(prefs.gentleSound, prefs.vibrate)
+        // With the app lock on, a notification gives away no more than that something was seen.
+        val locked = SettingsRepository.settings.value.biometricLockEnabled
+        val discreet = when {
+            alert.isPerson -> "Person seen"
+            alert.kindLabel.contains(Regex("car|truck|motorcycle", RegexOption.IGNORE_CASE)) -> "Vehicle seen"
+            else -> "Something seen"
+        }
         val title = "${alert.kindLabel} at ${friendlyCameraName(alert.camera)}"
         val body = buildString {
             append(site.name)
@@ -366,23 +444,37 @@ class AlertMonitorService : Service() {
         val deletePi = AlertActionReceiver.intent(this, AlertActionReceiver.ACTION_DISMISS, site.id, alert.camera, alert.id, tag = "del")
         val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(title)
-            .setContentText(body)
+            .setContentTitle(if (locked) discreet else title)
+            .setContentText(if (locked) "Unlock FrigView to see it" else body)
             .setContentIntent(pi)
             .setDeleteIntent(deletePi)
+            // For lock screens set to hide sensitive content.
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(this, channelId).setSmallIcon(R.drawable.ic_notification).setContentTitle(discreet).setContentText("Unlock to see it").build()
+            )
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
 
-        fun button(label: String, action: String) =
-            builder.addAction(0, label, AlertActionReceiver.intent(this, action, site.id, alert.camera, alert.id))
+        fun button(label: String, action: String, unlockFirst: Boolean = false) = builder.addAction(
+            NotificationCompat.Action.Builder(0, label, AlertActionReceiver.intent(this, action, site.id, alert.camera, alert.id))
+                .setAuthenticationRequired(unlockFirst)
+                .build()
+        )
         // Android shows three. Swiping the notification away already dismisses it via deleteIntent.
-        button("Silence", AlertActionReceiver.ACTION_SILENCE_ASK)
-        if (site.haToken.isNotBlank() && site.floodlightsEntity.isNotBlank()) button("Lights on", AlertActionReceiver.ACTION_FLOODLIGHTS_ON)
-        if (site.haToken.isNotBlank() && site.alarmsEntity.isNotBlank()) button("Sound alarm", AlertActionReceiver.ACTION_ALARMS_ON)
+        button("Silence", AlertActionReceiver.ACTION_SILENCE_ASK, unlockFirst = locked)
+        // The app lock covers these too, so with it on they are only in the app.
+        if (!locked && site.haToken.isNotBlank()) {
+            if (site.floodlightsEntity.isNotBlank()) button("Lights on", AlertActionReceiver.ACTION_FLOODLIGHTS_ON, unlockFirst = true)
+            if (site.alarmsEntity.isNotBlank()) button("Sound alarm", AlertActionReceiver.ACTION_ALARMS_ON, unlockFirst = true)
+        }
+        if (locked) {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(notifId, builder.build())
+            return
+        }
 
-        if (!prefs.vibrate) builder.setVibrate(longArrayOf(0L))
         if (picture != null) builder.setLargeIcon(picture)
         val big = NotificationCompat.BigPictureStyle().setSummaryText(body)
         if (clip != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -395,7 +487,7 @@ class AlertMonitorService : Service() {
         nm.notify(notifId, builder.build())
     }
 
-    private fun buildMonitorNotification(): Notification {
+    private fun buildMonitorNotification(status: String): Notification {
         val pi = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -403,7 +495,8 @@ class AlertMonitorService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_MONITOR)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("FrigView")
-            .setContentText("Watching your cameras")
+            .setContentText(status)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(status))
             .setContentIntent(pi)
             .setOngoing(true)
             .setSilent(true)
@@ -411,8 +504,9 @@ class AlertMonitorService : Service() {
     }
 
     override fun onDestroy() {
-        monitorSockets.values.forEach { it.close(1000, "destroyed") }
+        val open = monitorSockets.values.toList()
         monitorSockets.clear()
+        open.forEach { it.socket.close(1000, "destroyed") }
         scope.cancel()
         super.onDestroy()
     }
@@ -422,11 +516,16 @@ class AlertMonitorService : Service() {
     companion object {
         const val CHANNEL_MONITOR = "frigview_monitor"
         const val CHANNEL_ALERTS_GENTLE = "frigview_alerts_gentle"
+        const val CHANNEL_ALERTS_SOUND = "frigview_alerts_sound"
+        const val CHANNEL_ALERTS_VIBRATE = "frigview_alerts_vibrate"
         const val CHANNEL_ALERTS_SILENT = "frigview_alerts_silent"
         const val NOTIF_MONITOR_ID = 1001
+        private const val WATCHING = "Watching your cameras"
+        const val CANT_UNLOCK = "FrigView can't unlock its settings, so it isn't watching. Open FrigView."
+        private const val MAX_AT_ONCE = 6
+        private val VEHICLES = setOf("car", "truck", "motorcycle")
         private const val CLIP_DELAY_MS = 12_000L
         private const val CLIP_FRAMES = 10
-        private const val CLIP_PREFIX = "clip-"
         const val EXTRA_SITE_ID = "site_id"
         const val EXTRA_SCRUB_CAMERA = "scrub_camera"
         const val EXTRA_SCRUB_TS = "scrub_ts"
@@ -435,6 +534,22 @@ class AlertMonitorService : Service() {
 
         fun sendLastAgain(context: Context) {
             context.startForegroundService(Intent(context, AlertMonitorService::class.java).setAction(ACTION_SEND_AGAIN))
+        }
+
+        /** Alerts already on show would otherwise keep their pictures and buttons after app lock is switched on. */
+        fun cancelShownAlerts(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.activeNotifications.filter { it.id != NOTIF_MONITOR_ID }.forEach { nm.cancel(it.id) }
+        }
+
+        /** Why alerts wouldn't be seen although they are switched on, or null when they would. */
+        fun blockedReason(context: Context, prefs: NotificationPrefs): String? {
+            val nm = NotificationManagerCompat.from(context)
+            if (!nm.areNotificationsEnabled()) return "Android is blocking FrigView's notifications, so you won't see any alerts."
+            val channel = nm.getNotificationChannelCompat(alertChannel(prefs.gentleSound, prefs.vibrate))
+            return if (channel?.importance == NotificationManagerCompat.IMPORTANCE_NONE) {
+                "\"${channel.name}\" is turned off in Android's settings, so you won't see any alerts."
+            } else null
         }
 
         fun syncRunning(context: Context, enabled: Boolean) {

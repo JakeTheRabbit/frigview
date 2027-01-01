@@ -1,9 +1,17 @@
 package io.frigview.app
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.IOException
+import java.io.InputStream
 import java.net.URI
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -15,10 +23,10 @@ import kotlin.math.min
 const val PARKED_IOU = 0.60f
 
 /**
- * Matches an event against the plates, names and parked spots the user marked as known.
+ * Matches an event against the plates, names and parked spots the user marked as known at [siteId].
  *
- * There is deliberately no "looks similar" match: average colours mostly describe the camera's
- * background, so they silence strangers.
+ * A match silences an alert, so it takes a whole plate or a whole name. There is deliberately no
+ * "looks similar" match, part of a plate is not enough, and neither is a mention in a description.
  */
 fun matchKnownEntity(
     s: AppSettings,
@@ -27,41 +35,36 @@ fun matchKnownEntity(
     isPerson: Boolean,
     plate: String?,
     subLabel: String?,
-    description: String?,
     boxNorm: List<Float>?,
 ): KnownEntityMatch? {
     val nPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotEmpty() }
     val nSub = subLabel?.let(::normalizePlate)?.takeIf { it.isNotEmpty() }
-    val nDesc = description?.let(::normalizePlate)
-
-    fun plateHit(known: String): Boolean =
-        nPlate != null && (nPlate == known || (known.length >= 4 && nPlate.contains(known)))
 
     if (!isPerson) {
-        for (ap in s.allowedPlates) {
+        // One that was added for this server goes before one for every server.
+        for (ap in s.allowedPlates.sortedBy { it.siteId == null }) {
+            if (ap.siteId != null && ap.siteId != siteId) continue
             val known = normalizePlate(ap.plate)
             if (known.isEmpty()) continue
-            val hit = plateHit(known) ||
-                (nSub != null && (nSub == known || nSub == normalizePlate(ap.label))) ||
-                (nDesc != null && known.length >= 4 && nDesc.contains(known))
+            val hit = nPlate == known || (nSub != null && (nSub == known || nSub == normalizePlate(ap.label)))
             if (hit) return KnownEntityMatch(ap.label.ifBlank { ap.plate }, ap.notifyOnMatch)
         }
     }
 
     val wantedType = if (isPerson) "person" else "vehicle"
-    val candidates = s.allowedCars.filter { it.entityType == wantedType }
+    val candidates = s.allowedCars.filter { it.entityType == wantedType && it.siteId == siteId }
 
     for (entity in candidates) {
         val known = entity.plate?.let(::normalizePlate).orEmpty()
         val names = listOfNotNull(entity.subLabel, entity.label).map(::normalizePlate)
-        if ((!isPerson && known.isNotEmpty() && plateHit(known)) || (nSub != null && nSub in names)) {
+        if ((!isPerson && known.isNotEmpty() && nPlate == known) || (nSub != null && nSub in names)) {
             return KnownEntityMatch(entity.label, entity.notifyOnMatch)
         }
     }
 
     if (!isPerson && boxNorm != null) {
         for (car in candidates) {
-            if (!car.isParked || car.siteId != siteId || car.camera != camera || car.boxNorm == null) continue
+            if (!car.isParked || car.camera != camera || car.boxNorm == null) continue
             // Its own plate would have matched above, so a different plate means another car took the spot.
             if (nPlate != null && !car.plate.isNullOrBlank()) continue
             if (boxIou(boxNorm, car.boxNorm) >= PARKED_IOU) {
@@ -87,7 +90,7 @@ fun boxIou(a: List<Float>, b: List<Float>): Float {
 
 /** Remembers which events were handled, and notices when Frigate adds a plate or name later. */
 class SeenEvents(private val capacity: Int = 1000) {
-    private class Entry(var fingerprint: String, var judged: Boolean = false)
+    private class Entry(var plate: String, var name: String?, var judged: Boolean = false)
 
     private val entries = object : LinkedHashMap<String, Entry>() {
         override fun removeEldestEntry(eldest: Map.Entry<String, Entry>) = size > capacity
@@ -96,15 +99,21 @@ class SeenEvents(private val capacity: Int = 1000) {
     /** True for a new event, or for one already judged whose plate or name has changed since. */
     @Synchronized
     fun needsLook(key: String, plate: String?, subLabel: String?): Boolean {
-        val fingerprint = "${plate.orEmpty()}|${subLabel.orEmpty()}"
         val old = entries[key]
         if (old == null) {
-            entries[key] = Entry(fingerprint)
+            entries[key] = Entry(plate.orEmpty(), subLabel.orEmpty())
             return true
         }
-        if (old.fingerprint == fingerprint) return false
-        old.fingerprint = fingerprint
-        return old.judged
+        val same = old.plate == plate.orEmpty() && (old.name == null || old.name == subLabel.orEmpty())
+        old.plate = plate.orEmpty()
+        old.name = subLabel.orEmpty()
+        return !same && old.judged
+    }
+
+    /** One from before a restart. The name it had wasn't kept, so the first one to turn up is not a change. */
+    @Synchronized
+    fun remember(key: String, plate: String?, judged: Boolean) {
+        entries.getOrPut(key) { Entry(plate.orEmpty(), name = null, judged) }
     }
 
     @Synchronized
@@ -234,6 +243,35 @@ fun inRecordingGap(ms: Long, segments: List<RecordingSegment>, nowMs: Long): Boo
     nowMs - ms > 120_000L && segments.none { ms in it.startMs - 5000L..it.endMs + 2000L }
 
 /**
+ * Where to go when someone lets go of the timeline at [ms] and nothing was recorded there: the start of the
+ * next clip or, if that is closer, the clip before, of which at most the last half minute. Null if both are
+ * more than [reachMs] away.
+ */
+fun nearestClip(ms: Long, segments: List<RecordingSegment>, reachMs: Long): Long? {
+    if (segments.any { ms in it.startMs..it.endMs }) return ms
+    val before = segments.indexOfLast { it.endMs < ms }
+    val after = segments.firstOrNull { it.startMs > ms }
+    val sinceBefore = if (before >= 0) ms - segments[before].endMs else Long.MAX_VALUE
+    val untilAfter = if (after != null) after.startMs - ms else Long.MAX_VALUE
+    if (minOf(sinceBefore, untilAfter) > reachMs) return null
+    // Frigate saves a clip in pieces of about ten seconds, which don't always meet exactly.
+    val sameClipMs = 2000L
+    if (after != null && (untilAfter <= sinceBefore || before >= 0 && after.startMs - segments[before].endMs <= sameClipMs)) return after.startMs
+    var first = before
+    while (first > 0 && segments[first].startMs - segments[first - 1].endMs <= sameClipMs) first--
+    return maxOf(segments[first].startMs, segments[before].endMs - 30_000L)
+}
+
+/** The event whose start is closest to where the timeline was tapped, if any is within [reachMs]. */
+fun eventNear(ms: Long, events: List<FrigateEvent>, reachMs: Long): FrigateEvent? {
+    fun away(ev: FrigateEvent) = kotlin.math.abs((ev.startTime * 1000.0).toLong() - ms)
+    return events.minByOrNull(::away)?.takeIf { away(it) <= reachMs }
+}
+
+/** Whether two recordings playing side by side are far enough apart to notice. Faster playback drifts more between checks. */
+fun outOfStep(aMs: Long, bMs: Long, speed: Float): Boolean = kotlin.math.abs(aMs - bMs) > 1500L * maxOf(1f, speed)
+
+/**
  * Judged by when something started, so what happened during the silence doesn't all arrive once it ends.
  * [camKey] is "site:camera".
  */
@@ -318,10 +356,11 @@ private fun parseBareHostInput(raw: String): Quad? {
     val slashIdx = trimmed.indexOf('/')
     val authority = if (slashIdx >= 0) trimmed.substring(0, slashIdx) else trimmed
     val path = if (slashIdx >= 0) trimmed.substring(slashIdx) else ""
-    if (authority.isBlank()) return null
+    // Ends in a colon when only "http://" was typed.
+    if (authority.isBlank() || authority.endsWith(':')) return null
 
     // Handle optional userinfo (user:pass@host:port) and IPv6 brackets ([::1]:5000)
-    val afterAt = authority.substringAfter('@')
+    val afterAt = authority.substringAfterLast('@')
     val (hostOnly, port) = if (afterAt.startsWith('[')) {
         val close = afterAt.indexOf(']')
         if (close < 0) return null
@@ -340,73 +379,81 @@ private fun parseBareHostInput(raw: String): Quad? {
 private data class Quad(val authority: String, val hostOnly: String, val port: Int?, val path: String)
 
 /**
- * Expands a Frigate address into candidate URLs to probe.
+ * Expands a Frigate address into candidate URLs to probe. Addresses that can't work are left out.
  * - Full URLs (`http://...` or `https://...`) are returned verbatim with zero guessing.
  * - Bare hostnames (e.g. `frigate.home`, `192.168.1.50`, `frigate.home:5000`, `frigate.example.com/frigate`)
- *   expand into the usual protocol & port suspects in priority order.
+ *   expand into the usual protocol & port suspects in priority order. Outside the home network that is
+ *   https only.
  */
-fun expandFrigateCandidates(raw: String, isExternal: Boolean = false): List<String> {
+fun expandFrigateCandidates(raw: String): List<String> {
     val trimmed = raw.trim().trimEnd('/')
     if (trimmed.isEmpty()) return emptyList()
-    if (HAS_SCHEME.containsMatchIn(trimmed)) return listOf(trimmed)
+    HAS_SCHEME.find(trimmed)?.let { return listOf(it.value.lowercase() + trimmed.removePrefix(it.value)).filter(::isWebUrl) }
     val (authority, hostOnly, port, path) = parseBareHostInput(trimmed) ?: return emptyList()
-    if (port != null) {
-        return when (port) {
-            5000, 80 -> listOf("http://$authority$path", "https://$authority$path")
-            else -> listOf("https://$authority$path", "http://$authority$path")
-        }
-    }
-    val lan = !isExternal && isLanHost(hostOnly)
-    return if (lan) {
-        listOf(
+    val all = when (port) {
+        null -> listOf(
             "https://$authority$path",
             "https://$authority:8971$path",
             "http://$authority:5000$path",
             "http://$authority$path",
         )
-    } else {
-        listOf(
-            "https://$authority$path",
-            "http://$authority$path",
-            "https://$authority:8971$path",
-            "http://$authority:5000$path",
-        )
+        5000, 80 -> listOf("http://$authority$path", "https://$authority$path")
+        else -> listOf("https://$authority$path", "http://$authority$path")
     }
+    return all.filter { isWebUrl(it) && (it.startsWith("https:") || isLanHost(hostOnly)) }
 }
 
 /**
- * Expands a Home Assistant address into candidate URLs to probe.
+ * Expands a Home Assistant address into candidate URLs to probe, by the same rules as Frigate's.
  * - Full URLs (`http://...` or `https://...`) are returned verbatim with zero guessing.
  * - Bare hostnames (e.g. `homeassistant.local`, `ha.home`, `xyz.ui.nabu.casa`) expand to common HA ports/protocols.
  */
-fun expandHomeAssistantCandidates(raw: String, isExternal: Boolean = false): List<String> {
+fun expandHomeAssistantCandidates(raw: String): List<String> {
     val trimmed = raw.trim().trimEnd('/')
     if (trimmed.isEmpty()) return emptyList()
-    if (HAS_SCHEME.containsMatchIn(trimmed)) return listOf(trimmed)
+    HAS_SCHEME.find(trimmed)?.let { return listOf(it.value.lowercase() + trimmed.removePrefix(it.value)).filter(::isWebUrl) }
     val (authority, hostOnly, port, path) = parseBareHostInput(trimmed) ?: return emptyList()
-    if (port != null) {
-        return when (port) {
-            8123, 80 -> listOf("http://$authority$path", "https://$authority$path")
-            else -> listOf("https://$authority$path", "http://$authority$path")
-        }
+    val secure = listOf("https://$authority$path", "https://$authority:8123$path")
+    val all = when (port) {
+        // At home, port 443 may well belong to something else.
+        null -> (if (isLanHost(hostOnly)) secure.reversed() else secure) + listOf("http://$authority:8123$path", "http://$authority$path")
+        8123, 80 -> listOf("http://$authority$path", "https://$authority$path")
+        else -> listOf("https://$authority$path", "http://$authority$path")
     }
-    val isCloudOrExternal = isExternal || hostOnly.lowercase().contains("nabu.casa") || !isLanHost(hostOnly)
-    return if (isCloudOrExternal) {
-        listOf(
-            "https://$authority$path",
-            "http://$authority:8123$path",
-            "https://$authority:8123$path",
-            "http://$authority$path",
-        )
-    } else {
-        listOf(
-            "http://$authority:8123$path",
-            "https://$authority$path",
-            "https://$authority:8123$path",
-            "http://$authority$path",
-        )
+    return all.filter { isWebUrl(it) && (it.startsWith("https:") || isLanHost(hostOnly)) }
+}
+
+private fun isWebUrl(url: String): Boolean = url.toHttpUrlOrNull() != null
+
+/** What is wrong with a typed server address, in words for the user. Null when it can be used or is empty. */
+fun addressProblem(raw: String): String? {
+    val t = raw.trim()
+    return when {
+        t.isEmpty() || expandFrigateCandidates(t).isNotEmpty() -> null
+        HAS_SCHEME.containsMatchIn(t) && !t.startsWith("http://", true) && !t.startsWith("https://", true) ->
+            "Start this address with https:// or http://"
+        else -> "This address can't be right. Check it for spaces and a wrong port number"
     }
 }
+
+/** Everything that decides where a site's logins may go. */
+fun SiteConfig.addresses(): List<String> = listOf(baseUrl, externalUrl, haUrl, haExternalUrl)
+
+/**
+ * Whether logins may be sent to [url]. Without encryption that is only ever inside the user's own
+ * network, and only if they typed http:// themselves or agreed to it in Settings.
+ */
+fun SiteConfig.mayLogInTo(url: HttpUrl): Boolean {
+    if (url.isHttps) return true
+    if (!isLanHost(url.host)) return false
+    return allowHttp || addresses().any { it.trim().toHttpUrlOrNull()?.sameOrigin(url) == true }
+}
+
+fun HttpUrl.sameOrigin(other: HttpUrl): Boolean = scheme == other.scheme && host == other.host && port == other.port
+
+/** True when requests to this site's Frigate carry something that must not be read by others. */
+fun SiteConfig.hasFrigateLogin(): Boolean =
+    username.isNotBlank() || proxyBasicUser.isNotBlank() || customHeaders.any { it.key.isNotBlank() && it.value.isNotBlank() }
 
 /** Normalizes an RTSP base address, accepting bare hostnames like `frigate.home` -> `rtsp://frigate.home:8554`. */
 fun normalizeRtspUrl(raw: String): String {
@@ -417,15 +464,67 @@ fun normalizeRtspUrl(raw: String): String {
     return if (port != null) "rtsp://$authority$path" else "rtsp://$authority:8554$path"
 }
 
-private val URL_LOGIN = Regex("(?<=://)[^/@]+@")
+/** The scheme, the part with the host in it, and the rest. The host ends at the first slash, ? or #, whatever comes later. */
+private fun splitAddress(url: String): Triple<String, String, String> {
+    val t = url.trim()
+    val scheme = HAS_SCHEME.find(t)?.value.orEmpty()
+    val rest = t.removePrefix(scheme)
+    val authority = rest.takeWhile { it !in "/\\?#" }
+    return Triple(scheme, authority, rest.drop(authority.length))
+}
+
+/**
+ * An address without the login that may be written into it. The query goes too, as keys and tokens are
+ * often put there.
+ */
+fun withoutLogin(url: String): String {
+    val (scheme, authority, rest) = splitAddress(url)
+    // A password with a slash in it breaks the address in two. It can't be used, but it can still be read.
+    if (!isWebUrl("http://$authority")) return scheme + (authority + rest).substringAfterLast('@').substringBefore('?').substringBefore('#')
+    return scheme + authority.substringAfterLast('@') + rest.substringBefore('?').substringBefore('#')
+}
+
+/** Where an address leads, so that two ways of writing the same one are equal and no two others are. */
+private fun destination(url: String): String {
+    val plain = withoutLogin(url)
+    plain.toHttpUrlOrNull()?.let { return "${it.scheme}://${it.host}:${it.port}${it.encodedPath.trimEnd('/')}" }
+    val (scheme, authority, rest) = splitAddress(plain)
+    return scheme.lowercase() + authority.lowercase() + rest.trimEnd('/')
+}
+
+private fun hasLogin(url: String): Boolean = '@' in splitAddress(url).second
+
+/** Whether these are the same server, for its alerts and known cars. One address in common is enough. */
+private fun SiteConfig.sameServerAs(other: SiteConfig): Boolean {
+    fun SiteConfig.places() = listOf(baseUrl, externalUrl).filter { it.isNotBlank() }.map(::destination)
+    return places().any { it in other.places() }
+}
+
+/** Why a header can't be sent, in words for the user. Null when it can be, or is empty. */
+fun headerProblem(header: CustomHeader): String? {
+    val name = header.key.trim()
+    val value = header.value.trim()
+    return when {
+        name.isEmpty() || value.isEmpty() -> null
+        name.any { it !in '!'..'~' || it == ':' } -> "A custom header's name can't have spaces, colons or special letters in it"
+        value.any { it != '\t' && it !in ' '..'~' } -> "The value of the header \"$name\" has a character in it that can't be sent. Paste it again"
+        else -> null
+    }
+}
+
+/** What would stop this server's settings from working at all, in words for the user. */
+fun SiteConfig.problem(): String? =
+    addresses().firstNotNullOfOrNull(::addressProblem)
+        ?: (customHeaders + haCustomHeaders).firstNotNullOfOrNull(::headerProblem)
+        ?: headerProblem(CustomHeader("Authorization", haToken))?.let { "The Home Assistant token has a character in it that can't be sent. Paste it again" }
 
 /** The same connection without anything that lets someone log in. */
 fun SiteConfig.withoutSecrets(): SiteConfig = copy(
-    baseUrl = baseUrl.replace(URL_LOGIN, ""),
-    externalUrl = externalUrl.replace(URL_LOGIN, ""),
-    rtspBaseUrl = rtspBaseUrl.replace(URL_LOGIN, ""),
-    haUrl = haUrl.replace(URL_LOGIN, ""),
-    haExternalUrl = haExternalUrl.replace(URL_LOGIN, ""),
+    baseUrl = withoutLogin(baseUrl),
+    externalUrl = withoutLogin(externalUrl),
+    rtspBaseUrl = withoutLogin(rtspBaseUrl),
+    haUrl = withoutLogin(haUrl),
+    haExternalUrl = withoutLogin(haExternalUrl),
     password = "",
     cameraPasswords = cameraPasswords.mapValues { "" },
     proxyBasicPass = "",
@@ -437,18 +536,22 @@ fun SiteConfig.withoutSecrets(): SiteConfig = copy(
 /**
  * Importing a config that was shared without logins keeps the logins already on this phone, but only
  * while the addresses are unchanged. Otherwise a shared config could send them to another server.
+ *
+ * What this phone trusts is never taken from a config: a certificate or plain http slipped into one
+ * would let someone else read the logins that are kept.
  */
 fun SiteConfig.keepingSecretsOf(old: SiteConfig?): SiteConfig {
-    if (old == null) return this
-    fun same(a: String, b: String) = a.replace(URL_LOGIN, "").trim().trimEnd('/') == b.replace(URL_LOGIN, "").trim().trimEnd('/')
+    if (old == null) return copy(trustedCerts = emptyMap(), allowHttp = false)
+    fun same(a: String, b: String) = destination(a) == destination(b)
+    fun address(new: String, had: String) = if (hasLogin(new)) new else had
     fun headers(new: List<CustomHeader>, had: List<CustomHeader>) = new.map { h ->
         if (h.value.isNotBlank()) h else h.copy(value = had.firstOrNull { it.key.equals(h.key, ignoreCase = true) }?.value.orEmpty())
     }
-    var out = this
+    var out = copy(trustedCerts = old.trustedCerts, allowHttp = old.allowHttp)
     if (same(baseUrl, old.baseUrl) && same(externalUrl, old.externalUrl)) {
         out = out.copy(
-            baseUrl = if ('@' in baseUrl) baseUrl else old.baseUrl,
-            externalUrl = if ('@' in externalUrl) externalUrl else old.externalUrl,
+            baseUrl = address(baseUrl, old.baseUrl),
+            externalUrl = address(externalUrl, old.externalUrl),
             password = password.ifBlank { old.password },
             cameraPasswords = cameraPasswords.mapValues { (name, value) -> value.ifBlank { old.cameraPasswords[name].orEmpty() } },
             proxyBasicPass = proxyBasicPass.ifBlank { old.proxyBasicPass },
@@ -457,9 +560,11 @@ fun SiteConfig.keepingSecretsOf(old: SiteConfig?): SiteConfig {
             clientCertPassword = clientCertPassword.ifBlank { old.clientCertPassword },
         )
     }
-    if (same(rtspBaseUrl, old.rtspBaseUrl) && '@' !in rtspBaseUrl) out = out.copy(rtspBaseUrl = old.rtspBaseUrl)
+    if (same(rtspBaseUrl, old.rtspBaseUrl)) out = out.copy(rtspBaseUrl = address(rtspBaseUrl, old.rtspBaseUrl))
     if (same(haUrl, old.haUrl) && same(haExternalUrl, old.haExternalUrl)) {
         out = out.copy(
+            haUrl = address(haUrl, old.haUrl),
+            haExternalUrl = address(haExternalUrl, old.haExternalUrl),
             haToken = haToken.ifBlank { old.haToken },
             haCustomHeaders = headers(haCustomHeaders, old.haCustomHeaders),
         )
@@ -484,7 +589,6 @@ fun xgViewToFrigView(root: JsonObject): JsonObject {
         "ttsScriptEntity" to "script.camera_tts",
     )
     val defaults = mapOf(
-        "allowSelfSignedTls" to JsonPrimitive(true),
         "alarmsEntity" to JsonPrimitive("input_boolean.outside_camera_siren_switch"),
         "floodlightsEntity" to JsonPrimitive("input_boolean.outdoor_floodlights"),
     )
@@ -508,21 +612,166 @@ fun withCameraPasswords(sites: List<SiteConfig>, root: JsonObject): List<SiteCon
     return sites.map { if (it.name.equals(server, ignoreCase = true)) it.copy(cameraPasswords = it.cameraPasswords + passwords) else it }
 }
 
-const val SETTINGS_VERSION = 1
+const val SETTINGS_VERSION = 2
 
 /** Brings settings saved by an older version up to date. */
 fun migrateSettings(s: AppSettings): AppSettings {
     if (s.settingsVersion >= SETTINGS_VERSION) return s
     return s.copy(
         settingsVersion = SETTINGS_VERSION,
-        // This used to default to on for everyone. Keep it only where a home address uses https.
+        // Bare addresses have always been tried over http too. Keep those working inside the home
+        // network, where the switch in Settings now shows it. New servers have to turn it on.
         sites = s.sites.map { site ->
-            val needsIt = listOf(site.baseUrl, site.haUrl).any { it.trim().startsWith("https", ignoreCase = true) && isLanHost(hostOf(it)) }
-            site.copy(allowSelfSignedTls = site.allowSelfSignedTls && needsIt)
+            site.copy(allowHttp = site.allowHttp || site.addresses().any { it.isNotBlank() && !HAS_SCHEME.containsMatchIn(it.trim()) })
         },
+        // "Outdoor only" used to mean every camera until some were chosen. Keep those alerts coming.
+        notifPrefs = if (s.settingsVersion < 2 && s.sites.all { it.outdoorCameras.isEmpty() }) s.notifPrefs.copy(outdoorOnly = false) else s.notifPrefs,
         // Marking a car as known used to silence every later car in that spot.
-        allowedCars = s.allowedCars.map { if (it.id.startsWith("known-")) it.copy(isParked = false) else it },
+        allowedCars = if (s.settingsVersion >= 1) s.allowedCars else {
+            s.allowedCars.map { if (it.id.startsWith("known-")) it.copy(isParked = false) else it }
+        },
     )
+}
+
+/**
+ * Settings from a file can hold anything. This puts back what the screens count on: lists without
+ * doubles, at least one server, numbers that make sense.
+ */
+fun AppSettings.sane(): AppSettings {
+    val goodSites = sites.filter { it.id.isNotBlank() }.distinctBy { it.id }.ifEmpty { listOf(defaultPrimarySite()) }.map {
+        it.copy(outdoorCameras = it.outdoorCameras.distinct(), homeCameras = it.homeCameras.distinct())
+    }
+    return copy(
+        sites = goodSites,
+        activeSiteId = if (goodSites.any { it.id == activeSiteId }) activeSiteId else goodSites.first().id,
+        gridColumns = gridColumns.coerceIn(1, 3),
+        notifPrefs = notifPrefs.copy(
+            nightStartHour = notifPrefs.nightStartHour.coerceIn(0, 23),
+            nightEndHour = notifPrefs.nightEndHour.coerceIn(0, 23),
+        ),
+        allowedPlates = allowedPlates.distinctBy { normalizePlate(it.plate) to it.siteId },
+        allowedCars = allowedCars.distinctBy { it.id },
+        pendingAlerts = pendingAlerts.distinctBy { it.id },
+        favoriteCameras = favoriteCameras.distinct(),
+        customCameraOrder = customCameraOrder.mapValues { it.value.distinct() },
+    )
+}
+
+/** Everything that belongs to one server goes with it, so nothing of it can turn up at another. */
+fun AppSettings.withoutSite(siteId: String): AppSettings {
+    val rest = sites.filterNot { it.id == siteId }
+    if (rest.isEmpty()) return this
+    return withoutThingsOf(siteId).copy(sites = rest, activeSiteId = if (activeSiteId == siteId) rest.first().id else activeSiteId)
+}
+
+private fun AppSettings.withoutThingsOf(siteId: String): AppSettings {
+    fun mine(key: String) = key.startsWith("$siteId:")
+    return copy(
+        notifPrefs = notifPrefs.copy(
+            mutedCameras = notifPrefs.mutedCameras.filterNot(::mine).toSet(),
+            snoozedCameras = notifPrefs.snoozedCameras.filterKeys { !mine(it) },
+        ),
+        allowedPlates = allowedPlates.filterNot { it.siteId == siteId },
+        allowedCars = allowedCars.filterNot { it.siteId == siteId },
+        pendingAlerts = pendingAlerts.filterNot { it.siteId == siteId },
+        favoriteCameras = favoriteCameras.filterNot(::mine),
+        hiddenCameras = hiddenCameras.filterNot(::mine).toSet(),
+        customCameraOrder = customCameraOrder - siteId,
+        alertProgress = alertProgress - siteId,
+    )
+}
+
+/** What has been and gone is not news. Remembers when that was, for a server that can't be reached yet. */
+private fun AppSettings.alertingFromNow(ids: List<String> = sites.map { it.id }): AppSettings {
+    val start = AlertProgress(until = 0.0, startedAt = System.currentTimeMillis() / 1000.0)
+    return copy(alertProgress = alertProgress + ids.associateWith { start })
+}
+
+/** With one server's settings replaced. If that changes what it alerts on, alerts start from now. */
+fun AppSettings.withSite(site: SiteConfig): AppSettings {
+    val old = siteById(site.id) ?: return this
+    fun SiteConfig.watched() = listOf(baseUrl, externalUrl, notificationsEnabled, outdoorCameras.toSet())
+    val changed = copy(sites = sites.map { if (it.id == site.id) site else it })
+    return if (old.watched() == site.watched()) changed else changed.alertingFromNow(listOf(site.id))
+}
+
+/** With other alert settings. Switching alerts on, or on for more cameras or hours, starts from now. */
+fun AppSettings.withNotifPrefs(prefs: NotificationPrefs): AppSettings {
+    fun NotificationPrefs.hours() = if (nightModeOnly) nightStartHour to nightEndHour else null
+    val fresh = (prefs.enabled && !notifPrefs.enabled) || prefs.outdoorOnly != notifPrefs.outdoorOnly || prefs.hours() != notifPrefs.hours()
+    return copy(notifPrefs = prefs).let { if (fresh) it.alertingFromNow() else it }
+}
+
+/** Night mode lifts "only at night". The day before it is not news. */
+fun AppSettings.withSecurityMode(mode: SecurityMode): AppSettings =
+    copy(securityMode = mode).let { if (mode == SecurityMode.NIGHT && securityMode != mode && notifPrefs.nightModeOnly) it.alertingFromNow() else it }
+
+/**
+ * What goes to another phone. It starts empty and names what may leave, so a setting added later
+ * stays out until someone decides otherwise.
+ */
+fun portableSettings(s: AppSettings, includeSecrets: Boolean, includeKnown: Boolean) = AppSettings(
+    settingsVersion = s.settingsVersion,
+    sites = s.sites.map {
+        (if (includeSecrets) it else it.withoutSecrets()).copy(clientCertPath = "", clientCertPassword = "", trustedCerts = emptyMap(), allowHttp = false)
+    },
+    activeSiteId = s.activeSiteId,
+    gridColumns = s.gridColumns,
+    autoBringActiveToTop = s.autoBringActiveToTop,
+    notifPrefs = s.notifPrefs.copy(snoozeUntilEpochSec = 0L, snoozedCameras = emptyMap()),
+    allowedPlates = if (includeKnown) s.allowedPlates else emptyList(),
+    allowedCars = if (includeKnown) s.allowedCars.map { it.copy(imagePath = "") } else emptyList(),
+    favoriteCameras = s.favoriteCameras,
+    customCameraOrder = s.customCameraOrder,
+)
+
+private val importJson = Json { ignoreUnknownKeys = true }
+
+/** A config that can't be used, with the reason in words for the user. */
+class BadConfig(message: String) : Exception(message)
+
+/** [cur] with the config in [raw] taken over, or [BadConfig]. */
+fun mergeImport(cur: AppSettings, raw: String): AppSettings {
+    val (root, read) = try {
+        val root = importJson.parseToJsonElement(raw.trim()).jsonObject
+        withCameraPasswords(cur.sites, root)?.let { return cur.copy(sites = it) }
+        root to importJson.decodeFromJsonElement<AppSettings>(xgViewToFrigView(root))
+    } catch (_: IllegalArgumentException) {
+        // The parser's own message quotes the config, logins and all.
+        throw BadConfig("That isn't a FrigView config")
+    }
+    if ("sites" !in root && "workSite" !in root && "homeSite" !in root) throw BadConfig("That isn't a FrigView config")
+    val new = migrateSettings(read).sane()
+    if (new.sites.none { it.hasAnyUrl() }) throw BadConfig("There are no Frigate servers in that config")
+    for (site in new.sites) {
+        site.problem()?.let { throw BadConfig("${site.name}: $it") }
+    }
+    // Every phone's first server has the same ID, so the ID alone doesn't make it the same server.
+    val kept = cur.sites.filter { new.siteById(it.id)?.sameServerAs(it) != true }.fold(cur) { s, gone -> s.withoutThingsOf(gone.id) }
+    return kept.copy(
+        // A path in a config would point at some file on this phone.
+        sites = new.sites.map { it.copy(clientCertPath = "", clientCertPassword = "").keepingSecretsOf(cur.siteById(it.id)) },
+        activeSiteId = new.activeSiteId,
+        gridColumns = new.gridColumns,
+        autoBringActiveToTop = new.autoBringActiveToTop,
+        notifPrefs = new.notifPrefs.copy(snoozeUntilEpochSec = cur.notifPrefs.snoozeUntilEpochSec, snoozedCameras = kept.notifPrefs.snoozedCameras),
+        allowedPlates = kept.allowedPlates + new.allowedPlates,
+        allowedCars = kept.allowedCars + new.allowedCars.map { it.copy(imagePath = "") },
+        favoriteCameras = new.favoriteCameras,
+        customCameraOrder = new.customCameraOrder,
+    ).alertingFromNow().sane()
+}
+
+/** Reads it all, or fails once there is more than [limit]. A picked file can be any size. */
+fun InputStream.readAtMost(limit: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    while (true) {
+        val n = read(buffer)
+        if (n < 0) return out.toByteArray()
+        if (out.size() + n > limit) throw IOException("That file is too big")
+        out.write(buffer, 0, n)
+    }
 }
 
 private val CAMERA_URL = Regex("""rtsp://([^:/@\s"']+):([^\s"'/]+)@([^:/\s"']+)""")
@@ -558,10 +807,10 @@ fun cameraAddress(stream: String, sources: Map<String, List<String>>, depth: Int
     return ""
 }
 
-/** Null means unknown: jammed, moving, offline and unreachable are not "unlocked". */
+/** Null means unknown: jammed, moving, offline and unreachable are not "unlocked". Garage doors and gates are open or closed. */
 fun lockStateOf(haState: String?): Boolean? = when (haState) {
-    "locked" -> true
-    "unlocked" -> false
+    "locked", "closed" -> true
+    "unlocked", "open" -> false
     else -> null
 }
 
@@ -790,6 +1039,59 @@ fun resolveEventQueryFilters(
     }
 }
 
+/** Everything Frigate reads number plates from. */
+private val VEHICLE_LABELS = listOf("car", "truck", "motorcycle", "bus", "school_bus", "garbage_truck")
+
+/** What the Review tab can be narrowed down to, and which of Frigate's labels to ask for. */
+enum class EventKind(val title: String, val labels: List<String>) {
+    ANYTHING("Anything", emptyList()),
+    PEOPLE("People", listOf("person")),
+    VEHICLES("Vehicles", VEHICLE_LABELS),
+    PLATES("Plates", VEHICLE_LABELS + "license_plate"),
+    DOGS("Dogs", listOf("dog")),
+    PARCELS("Parcels", listOf("package"));
+
+    /** Frigate keeps a plate with the vehicle it was read from, and can't be asked for only those. */
+    fun matches(ev: FrigateEvent): Boolean = this != PLATES || ev.label == "license_plate" || !ev.plate.isNullOrBlank()
+}
+
+/** What a search turned up. [lookedBackTo] is set when it stopped there and older events may match too. */
+data class EventSearch(val found: List<FrigateEvent>, val lookedBackTo: Long? = null)
+
+private const val SEARCH_PAGE = 100
+private const val MAX_SEARCH_PAGES = 10
+private const val ENOUGH_FOUND = 80
+
+/** Whether [text] is in anything the Review tab shows about [ev]. */
+fun eventMatches(ev: FrigateEvent, text: String): Boolean =
+    (listOf(ev.camera, friendlyCameraName(ev.camera), ev.label, ev.subLabel, ev.plate, ev.description) + ev.zones)
+        .any { it?.contains(text, ignoreCase = true) == true }
+
+/**
+ * Goes back through Frigate's events from [before], or from now, until [enough] of them match [text] and
+ * [kind] or it has looked at a thousand. Null if Frigate didn't answer at all.
+ */
+suspend fun searchBack(
+    text: String,
+    before: Long? = null,
+    kind: EventKind = EventKind.ANYTHING,
+    enough: Int = ENOUGH_FOUND,
+    fetchPage: suspend (beforeSec: Long?, limit: Int) -> List<FrigateEvent>?,
+): EventSearch? {
+    val found = LinkedHashMap<String, FrigateEvent>()
+    var until = before
+    for (page in 1..MAX_SEARCH_PAGES) {
+        val events = fetchPage(until, SEARCH_PAGE) ?: if (page == 1) return null else break
+        events.filter { kind.matches(it) && eventMatches(it, text) }.associateByTo(found) { it.id }
+        if (events.size < SEARCH_PAGE) return EventSearch(found.values.toList())
+        // Rounded up, so others in the same second aren't skipped, but always further back than last time.
+        val oldest = ceil(events.minOf { it.startTime }).toLong()
+        until = until?.let { min(oldest, it - 1) } ?: oldest
+        if (found.size >= enough) break
+    }
+    return EventSearch(found.values.toList(), until)
+}
+
 // ---------------------------------------------------------------- Main view camera visibility
 
 /** Returns only cameras not hidden by the user on the main live view for [siteId]. */
@@ -894,9 +1196,11 @@ data class HomeConsoleRow(
 fun packHomeConsoleRows(
     cameras: List<CameraInfo>,
     sizes: Map<String, String>,
+    short: Boolean = false,
 ): List<HomeConsoleRow> {
     if (cameras.isEmpty()) return emptyList()
-    val maxCols = homeConsoleGridCols(cameras.size)
+    // A phone on its side has room beside the pictures, not below them.
+    val maxCols = if (!short) homeConsoleGridCols(cameras.size) else if (cameras.size <= 4) cameras.size else (cameras.size + 1) / 2
     val rows = mutableListOf<HomeConsoleRow>()
     val current = mutableListOf<Pair<CameraInfo, HomeTileSize>>()
 
@@ -909,7 +1213,7 @@ fun packHomeConsoleRows(
 
     for (cam in cameras) {
         val sz = HomeTileSize.fromStored(sizes[cam.id])
-        if (sz.fullWidth) {
+        if (sz.fullWidth && !short) {
             flush()
             rows.add(HomeConsoleRow(listOf(cam to sz), sz.rowWeight))
         } else {
@@ -933,6 +1237,16 @@ fun moveHomeCamera(order: List<String>, fromId: String, toId: String): List<Stri
     return next
 }
 
+/**
+ * What the two ways to work a door are called: letting someone in, and shutting it. The second is null
+ * for things that only do one thing, such as a button, where "lock" would open the door as well.
+ */
+fun doorWords(entityId: String): Pair<String, String?> = when (entityId.trim().substringBefore('.', "lock").lowercase()) {
+    "cover" -> "Open" to "Close"
+    "button", "input_button", "script" -> "Open" to null
+    else -> "Unlock" to "Lock"
+}
+
 /** Resolves the Home Assistant `(domain, service)` to lock/unlock or trigger a configured door entity. */
 fun doorServiceFor(entityId: String, lock: Boolean): Pair<String, String> {
     val trimmed = entityId.trim()
@@ -946,3 +1260,7 @@ fun doorServiceFor(entityId: String, lock: Boolean): Pair<String, String> {
         else -> domain to if (lock) "turn_off" else "turn_on"
     }
 }
+
+/** Camera and server names go into file names, where slashes and the like would point somewhere else. */
+fun safeFileName(name: String): String =
+    name.replace(Regex("[^\\p{L}\\p{N}._-]+"), "_").trim('.', '_').take(80).ifBlank { "FrigView" }

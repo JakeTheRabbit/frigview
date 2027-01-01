@@ -99,7 +99,7 @@ fun AppHeader(
 ) {
     val active = settings.activeSite()
     var open by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().background(BgDark).statusBarsPadding()) {
+    Column(Modifier.fillMaxWidth().background(BgDark).windowInsetsPadding(screenEdges().only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -152,7 +152,10 @@ fun AppHeader(
                 Text(
                     when (FrigateApi.problemWith(active.id)) {
                         FrigateApi.SiteProblem.LOGIN -> "${active.name} didn't accept the login. Check the user and password in Settings."
-                        FrigateApi.SiteProblem.CERTIFICATE -> "${active.name} uses its own certificate. Turn on Accept self-signed certificates in Settings."
+                        FrigateApi.SiteProblem.CERTIFICATE -> "This phone doesn't know the certificate of ${active.name}. Press Test in Settings to look at it."
+                        FrigateApi.SiteProblem.UNENCRYPTED -> "${active.name} only answers without encryption, so your login wasn't sent. You can allow that in Settings."
+                        FrigateApi.SiteProblem.NEEDS_HTTPS -> "${active.name} only answers without encryption, so your login wasn't sent. Outside your own network its address has to start with https://."
+                        FrigateApi.SiteProblem.ADDRESS -> "The address of ${active.name} can't be used. Check it in Settings."
                         null -> "Can't reach ${active.name}. Check your Wi-Fi or VPN."
                     },
                     color = TextBright,
@@ -170,7 +173,7 @@ private fun HeaderPill(onClick: () -> Unit, content: @Composable RowScope.() -> 
             .clip(CircleShape)
             .border(1.dp, Color(0x26FFFFFF), CircleShape)
             .clickable { onClick() }
-            .heightIn(min = 34.dp)
+            .heightIn(min = 40.dp)
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -355,20 +358,20 @@ private fun LiveWallPage(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (site.floodlightsEntity.isNotBlank()) {
                         ShButton(
-                            if (ha.floodlightsOn) "Turn lights off" else "Floodlights",
+                            when (ha.floodlightsOn) { true -> "Turn lights off"; false -> "Floodlights"; null -> "Floodlights: unknown" },
                             onToggleFloodlights,
                             Modifier.weight(1f),
-                            variant = if (ha.floodlightsOn) ShVariant.Primary else ShVariant.Outline,
+                            variant = if (ha.floodlightsOn == true) ShVariant.Primary else ShVariant.Outline,
                             icon = Icons.Outlined.Lightbulb,
                             enabled = ha.connected && !ha.busy,
                         )
                     }
                     if (site.alarmsEntity.isNotBlank()) {
                         ShButton(
-                            if (ha.alarmsOn) "Stop siren" else "Siren",
+                            when (ha.alarmsOn) { true -> "Stop siren"; false -> "Siren"; null -> "Siren: unknown" },
                             onToggleAlarms,
                             Modifier.weight(1f),
-                            variant = if (ha.alarmsOn) ShVariant.Destructive else ShVariant.Outline,
+                            variant = if (ha.alarmsOn == true) ShVariant.Destructive else ShVariant.Outline,
                             icon = Icons.Outlined.Campaign,
                             enabled = ha.connected && !ha.busy,
                         )
@@ -735,7 +738,7 @@ fun PictureTag(text: String, modifier: Modifier = Modifier, dot: Color? = null) 
 @Composable
 private fun PictureIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
     Box(
-        Modifier.size(36.dp).clip(CircleShape).clickable { onClick() },
+        Modifier.size(40.dp).clip(CircleShape).clickable { onClick() },
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(26.dp).clip(CircleShape).background(Color(0x800A0A0A)), contentAlignment = Alignment.Center) {
@@ -788,7 +791,7 @@ fun OutdoorSecurityScreen(
     val ready = haState.connected && !haState.busy
     var talkingCamId by remember(site.id) { mutableStateOf<String?>(null) }
     var pendingTalkCam by remember(site.id) { mutableStateOf<CameraInfo?>(null) }
-    var confirmDoor by remember { mutableStateOf<Triple<String, Boolean, Boolean>?>(null) } // (label, lock, isSecond)
+    var askDoor by remember(site.id) { mutableStateOf<DoorAsk?>(null) }
     var showConfig by remember(site.id) { mutableStateOf(false) }
 
     // Interactive Edit Layout state: drag-and-drop reorder + expand/shrink per camera
@@ -808,7 +811,6 @@ fun OutdoorSecurityScreen(
         val extras = baseShownCams.filter { it.id !in liveOrder }
         ordered + extras
     }
-    val packedRows = remember(shownCams, liveSizes) { packHomeConsoleRows(shownCams, liveSizes) }
     val latestOrder by rememberUpdatedState(shownCams.map { it.id })
     val latestSizes by rememberUpdatedState(liveSizes)
     val latestSite by rememberUpdatedState(site)
@@ -830,7 +832,7 @@ fun OutdoorSecurityScreen(
         persistLayout(sizes = updated)
     }
 
-    val talkSession = remember(site.id) { TwoWayTalkSession() }
+    val talkSession = rememberTalkSession(site.id) { talkingCamId = null }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val cam = pendingTalkCam
         pendingTalkCam = null
@@ -841,7 +843,6 @@ fun OutdoorSecurityScreen(
             onToast("Allow the microphone to talk through a camera")
         }
     }
-    DisposableEffect(talkSession) { onDispose { talkSession.stop() } }
 
     fun toggleCamTalk(cam: CameraInfo) {
         val wasTalking = talkingCamId == cam.id
@@ -861,13 +862,8 @@ fun OutdoorSecurityScreen(
     val door2Label = site.secondLockEntityLabel.ifBlank { "Entrance" }
 
     // Single non-scrolling Home Console: all picked cameras + per-camera controls fit cleanly above the 4-key action dock.
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgDark)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    val console: @Composable ColumnScope.(Boolean) -> Unit = { short ->
+        val packedRows = remember(shownCams, liveSizes, short) { packHomeConsoleRows(shownCams, liveSizes, short) }
         // Slim 1-line console header
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -908,7 +904,7 @@ fun OutdoorSecurityScreen(
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
                     Box(Modifier.size(6.dp).clip(CircleShape).background(if (haState.connected) LiveGreen else WarnAmber))
-                    Text(if (haState.connected) "HA" else "HA offline", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text(if (haState.connected) "Devices" else "Devices offline", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
             if (shownCams.isNotEmpty()) {
@@ -958,6 +954,10 @@ fun OutdoorSecurityScreen(
                     }
                 }
             }
+        }
+
+        if (hasHa && haState.problem != null) {
+            Text("Home Assistant: ${haState.problem}", color = AlarmRed, fontSize = 12.sp, lineHeight = 16.sp)
         }
 
         // Auto-fit zero-scroll camera grid with drag-and-drop reorder + per-camera expand/shrink
@@ -1041,9 +1041,9 @@ fun OutdoorSecurityScreen(
                                     reconnectEpoch = reconnectEpoch,
                                     talking = talkingCamId == cam.id,
                                     hasCamLight = !site.cameraLightEntities[cam.id].isNullOrBlank(),
-                                    camLightOn = haState.cameraLightsOn[cam.id] == true,
+                                    camLightOn = haState.cameraLightsOn[cam.id],
                                     hasCamSiren = !site.cameraSirenEntities[cam.id].isNullOrBlank(),
-                                    camSirenOn = haState.cameraSirensOn[cam.id] == true,
+                                    camSirenOn = haState.cameraSirensOn[cam.id],
                                     hasTts = hasHa && site.ttsScriptEntity.isNotBlank(),
                                     haReady = ready,
                                     compact = row.items.size >= 3 || tileSize == HomeTileSize.SMALL,
@@ -1086,75 +1086,46 @@ fun OutdoorSecurityScreen(
             }
         }
 
-        // Fixed 4-Key Bottom Dock: Front Door · Entrance Door · All Siren · All Floodlights (never scrolls!)
-        Row(
-            modifier = Modifier.fillMaxWidth().height(64.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val door1Configured = hasHa && site.lockEntity.isNotBlank()
-            val door1Unlocked = haState.lockLocked == false
-            HomeActionKey(
-                icon = if (door1Unlocked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                label = door1Label,
-                statusText = when {
-                    !door1Configured -> "Set up"
-                    haState.lockLocked == true -> "Unlock"
-                    haState.lockLocked == false -> "Unlocked"
-                    else -> "Unlock"
-                },
-                statusDot = when {
-                    !door1Configured -> null
-                    haState.lockLocked == true -> LiveGreen
-                    haState.lockLocked == false -> AlarmRed
-                    else -> WarnAmber
-                },
-                active = door1Unlocked,
-                danger = false,
-                enabled = !haState.busy,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onClick = {
-                    if (!door1Configured) showConfig = true
-                    else confirmDoor = Triple(door1Label, door1Unlocked, false)
-                },
-            )
+    }
 
-            val door2Configured = hasHa && site.secondLockEntity.isNotBlank()
-            val door2Unlocked = haState.secondLockLocked == false
-            HomeActionKey(
-                icon = if (door2Unlocked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                label = door2Label,
-                statusText = when {
-                    !door2Configured -> "Set up"
-                    haState.secondLockLocked == true -> "Unlock"
-                    haState.secondLockLocked == false -> "Unlocked"
-                    else -> "Unlock"
-                },
-                statusDot = when {
-                    !door2Configured -> null
-                    haState.secondLockLocked == true -> LiveGreen
-                    haState.secondLockLocked == false -> AlarmRed
-                    else -> WarnAmber
-                },
-                active = door2Unlocked,
-                danger = false,
-                enabled = !haState.busy,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onClick = {
-                    if (!door2Configured) showConfig = true
-                    else confirmDoor = Triple(door2Label, door2Unlocked, true)
-                },
-            )
+    // Fixed 4-key dock: Front Door · Entrance Door · All Siren · All Floodlights (never scrolls!)
+    val dock: @Composable (Modifier) -> Unit = { key ->
+            // A state from before the connection was lost says nothing about the door now.
+            listOf(
+                DoorAsk(door1Label, site.lockEntity, haState.lockLocked.takeIf { haState.connected }, second = false),
+                DoorAsk(door2Label, site.secondLockEntity, haState.secondLockLocked.takeIf { haState.connected }, second = true),
+            ).forEach { door ->
+                val configured = hasHa && door.entity.isNotBlank()
+                val oneWay = doorWords(door.entity).second == null
+                val isOpen = door.locked == false
+                HomeActionKey(
+                    icon = if (isOpen || oneWay) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                    label = door.label,
+                    statusText = if (!configured) "Set up" else door.statusText(),
+                    statusDot = when {
+                        !configured || oneWay -> null
+                        door.locked == true -> LiveGreen
+                        isOpen -> AlarmRed
+                        else -> WarnAmber
+                    },
+                    active = isOpen,
+                    danger = false,
+                    enabled = !haState.busy,
+                    modifier = key,
+                    onClick = { if (configured) askDoor = door else showConfig = true },
+                )
+            }
 
             val sirenConfigured = hasHa && site.alarmsEntity.isNotBlank()
             HomeActionKey(
                 icon = Icons.Outlined.Campaign,
-                label = if (haState.alarmsOn) "Stop siren" else "All siren",
-                statusText = if (!sirenConfigured) "Set up" else if (haState.alarmsOn) "ON" else "Off",
-                statusDot = if (!sirenConfigured) null else if (haState.alarmsOn) AlarmRed else null,
-                active = haState.alarmsOn,
-                danger = haState.alarmsOn,
+                label = if (haState.alarmsOn == true) "Stop siren" else "All siren",
+                statusText = if (!sirenConfigured) "Set up" else onOffWord(haState.alarmsOn),
+                statusDot = if (!sirenConfigured) null else when (haState.alarmsOn) { true -> AlarmRed; false -> null; null -> WarnAmber },
+                active = haState.alarmsOn == true,
+                danger = haState.alarmsOn == true,
                 enabled = !haState.busy,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
+                modifier = key,
                 onClick = {
                     if (!sirenConfigured) showConfig = true else onToggleAlarms()
                 },
@@ -1163,30 +1134,35 @@ fun OutdoorSecurityScreen(
             val lightsConfigured = hasHa && site.floodlightsEntity.isNotBlank()
             HomeActionKey(
                 icon = Icons.Outlined.Lightbulb,
-                label = if (haState.floodlightsOn) "Lights off" else "Floodlights",
-                statusText = if (!lightsConfigured) "Set up" else if (haState.floodlightsOn) "ON" else "Off",
-                statusDot = if (!lightsConfigured) null else if (haState.floodlightsOn) WarnAmber else null,
-                active = haState.floodlightsOn,
+                label = if (haState.floodlightsOn == true) "Lights off" else "Floodlights",
+                statusText = if (!lightsConfigured) "Set up" else onOffWord(haState.floodlightsOn),
+                statusDot = if (!lightsConfigured || haState.floodlightsOn == false) null else WarnAmber,
+                active = haState.floodlightsOn == true,
                 danger = false,
                 enabled = !haState.busy,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
+                modifier = key,
                 onClick = {
                     if (!lightsConfigured) showConfig = true else onToggleFloodlights()
                 },
             )
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize().background(BgDark).padding(horizontal = 10.dp, vertical = 6.dp)) {
+        // A phone on its side: the dock goes next to the cameras, or there would be hardly any picture left.
+        if (maxHeight < 360.dp && maxWidth > maxHeight) {
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) { console(true) }
+                Column(Modifier.width(96.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) { dock(Modifier.weight(1f).fillMaxWidth()) }
+            }
+        } else {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                console(false)
+                Row(Modifier.fillMaxWidth().height(64.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { dock(Modifier.weight(1f).fillMaxHeight()) }
+            }
         }
     }
 
-    confirmDoor?.let { (label, shouldLock, isSecond) ->
-        ConfirmDialog(
-            title = if (shouldLock) "Lock $label?" else "Unlock $label?",
-            text = if (shouldLock) "Locks $label at ${site.name}." else "Unlocks $label at ${site.name} right away.",
-            confirm = if (shouldLock) "Lock" else "Unlock",
-            destructive = !shouldLock,
-            onDismiss = { confirmDoor = null },
-            onConfirm = { onSetLock(shouldLock, isSecond) },
-        )
-    }
+    askDoor?.let { door -> DoorDialog(door, site.name, onDismiss = { askDoor = null }) { lock -> onSetLock(lock, door.second) } }
 
     if (showConfig) {
         HomeConsoleConfigDialog(
@@ -1202,6 +1178,58 @@ fun OutdoorSecurityScreen(
     }
 }
 
+private fun onOffWord(on: Boolean?) = when (on) { true -> "ON"; false -> "Off"; null -> "Unknown" }
+
+/** A door as it was when tapped. [locked] is null when its state isn't known. */
+private data class DoorAsk(val label: String, val entity: String, val locked: Boolean?, val second: Boolean) {
+    fun statusText(): String = when (doorWords(entity).second) {
+        null -> "Open"
+        "Close" -> when (locked) { true -> "Closed"; false -> "Open"; null -> "Unknown" }
+        else -> when (locked) { true -> "Locked"; false -> "Unlocked"; null -> "Unknown" }
+    }
+}
+
+/** Always names what will happen. With the state unknown it offers both, rather than guess. */
+@Composable
+private fun DoorDialog(door: DoorAsk, siteName: String, onDismiss: () -> Unit, onSetLock: (Boolean) -> Unit) {
+    val (open, close) = doorWords(door.entity)
+    if (close != null && door.locked == null) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = PanelDark,
+            title = { Text(door.label, color = TextBright, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Home Assistant hasn't said what state it is in at $siteName.", color = TextMuted, fontSize = 14.sp, lineHeight = 20.sp)
+                    ShButton(close, { onDismiss(); onSetLock(true) }, Modifier.fillMaxWidth(), ShVariant.Primary)
+                    ShButton(open, { onDismiss(); onSetLock(false) }, Modifier.fillMaxWidth(), ShVariant.Destructive)
+                }
+            },
+            confirmButton = { ShButton("Cancel", onDismiss) },
+        )
+    } else {
+        val lock = close != null && door.locked == false
+        val word = if (lock) close!! else open
+        ConfirmDialog(
+            title = "$word ${door.label}?",
+            text = "This happens at $siteName right away.",
+            confirm = word,
+            destructive = !lock,
+            onDismiss = onDismiss,
+            onConfirm = { onSetLock(lock) },
+        )
+    }
+}
+
+private class TileAction(
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val label: String,
+    val tint: Color = TextBright,
+    val bg: Color = CardDark,
+    val enabled: Boolean = true,
+    val onClick: () -> Unit,
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HomeConsoleCameraTile(
@@ -1212,9 +1240,9 @@ private fun HomeConsoleCameraTile(
     reconnectEpoch: Int,
     talking: Boolean,
     hasCamLight: Boolean,
-    camLightOn: Boolean,
+    camLightOn: Boolean?,
     hasCamSiren: Boolean,
-    camSirenOn: Boolean,
+    camSirenOn: Boolean?,
     hasTts: Boolean,
     haReady: Boolean,
     compact: Boolean,
@@ -1232,6 +1260,7 @@ private fun HomeConsoleCameraTile(
     modifier: Modifier = Modifier,
 ) {
     var ttsMenuOpen by remember { mutableStateOf(false) }
+    var moreOpen by remember { mutableStateOf(false) }
     val hasPerson = "person" in activeLabels
     val border = when {
         isDragged -> AccentCyan
@@ -1309,7 +1338,7 @@ private fun HomeConsoleCameraTile(
                             color = Color(0xD918181B),
                             shape = CircleShape,
                             border = BorderStroke(1.dp, if (canShrink) TextBright.copy(alpha = 0.5f) else UniFiHairline),
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(40.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -1326,7 +1355,7 @@ private fun HomeConsoleCameraTile(
                             color = Color(0xD918181B),
                             shape = CircleShape,
                             border = BorderStroke(1.dp, if (canExpand) AccentCyan else UniFiHairline),
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(40.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -1341,87 +1370,70 @@ private fun HomeConsoleCameraTile(
                 }
             }
         }
-        // Per-camera controls docked directly underneath the video (Talk + optional Light/Siren + Scrub + Full/PTZ + Say)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(PanelDark)
-                .padding(horizontal = 5.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Surface(
-                onClick = onTalk,
-                color = if (talking) DestructiveBg else CardDark,
-                shape = RoundedCornerShape(6.dp),
-                border = BorderStroke(1.dp, if (talking) AlarmRed else UniFiHairline),
-                modifier = Modifier.weight(1f).height(28.dp),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
+        // Per-camera controls docked directly underneath the video. What doesn't fit goes under More.
+        val actions = buildList {
+            if (hasCamLight) add(TileAction(Icons.Outlined.Lightbulb, "Camera light, ${onOffWord(camLightOn).lowercase()}", if (camLightOn == true) WarnAmber else TextBright, if (camLightOn == true) WarnAmber.copy(alpha = 0.18f) else CardDark, haReady, onToggleLight))
+            if (hasCamSiren) add(TileAction(Icons.Outlined.Campaign, "Camera siren, ${onOffWord(camSirenOn).lowercase()}", if (camSirenOn == true) AlarmRed else TextBright, if (camSirenOn == true) DestructiveBg else CardDark, haReady, onToggleSiren))
+            add(TileAction(Icons.Outlined.History, "Look back", onClick = onScrub))
+            add(TileAction(if (camera.hasPtz) Icons.Outlined.OpenWith else Icons.Outlined.Fullscreen, if (camera.hasPtz) "PTZ & Live" else "Full screen", onClick = onFullScreen))
+            if (hasTts) add(TileAction(Icons.Outlined.RecordVoiceOver, "Say warning") { ttsMenuOpen = true })
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 5.dp, vertical = 4.dp)) {
+            // Next to Talk, which takes what is left.
+            val room = ((maxWidth + 4.dp) / 40.dp).toInt() - 1
+            val shown = if (actions.size <= room) actions else actions.take((room - 1).coerceAtLeast(0))
+            val rest = actions.drop(shown.size)
+            val talkHasLabel = maxWidth - 40.dp * minOf(actions.size, room).coerceAtLeast(0) >= 64.dp
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Surface(
+                    onClick = onTalk,
+                    color = if (talking) DestructiveBg else CardDark,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, if (talking) AlarmRed else UniFiHairline),
+                    modifier = Modifier.weight(1f).height(40.dp),
                 ) {
-                    Icon(
-                        if (talking) Icons.Outlined.MicOff else Icons.Outlined.Mic,
-                        contentDescription = if (talking) "Stop talking" else "Talk",
-                        tint = if (talking) AlarmRed else TextBright,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    if (!compact) {
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            if (talking) "Stop" else "Talk",
-                            color = if (talking) AlarmRed else TextBright,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                        Icon(
+                            if (talking) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+                            contentDescription = if (talking) "Stop talking" else "Talk",
+                            tint = if (talking) AlarmRed else TextBright,
+                            modifier = Modifier.size(16.dp),
                         )
-                    }
-                }
-            }
-            if (hasCamLight) {
-                MiniTileIconBtn(
-                    icon = Icons.Outlined.Lightbulb,
-                    label = "Camera light",
-                    tint = if (camLightOn) WarnAmber else TextBright,
-                    bg = if (camLightOn) WarnAmber.copy(alpha = 0.18f) else CardDark,
-                    enabled = haReady,
-                    onClick = onToggleLight,
-                )
-            }
-            if (hasCamSiren) {
-                MiniTileIconBtn(
-                    icon = Icons.Outlined.Campaign,
-                    label = "Camera siren",
-                    tint = if (camSirenOn) AlarmRed else TextBright,
-                    bg = if (camSirenOn) DestructiveBg else CardDark,
-                    enabled = haReady,
-                    onClick = onToggleSiren,
-                )
-            }
-            if (hasTts && !compact) {
-                Box {
-                    MiniTileIconBtn(Icons.Outlined.RecordVoiceOver, "Say warning", TextBright, CardDark, true) { ttsMenuOpen = true }
-                    DropdownMenu(ttsMenuOpen, { ttsMenuOpen = false }, containerColor = PanelDark) {
-                        SPEAK_PHRASES.forEach { msg ->
-                            DropdownMenuItem(
-                                text = { Text(msg, color = TextBright, fontSize = 13.sp) },
-                                onClick = { ttsMenuOpen = false; onSpeakTts(msg) },
+                        if (talkHasLabel) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                if (talking) "Stop" else "Talk",
+                                color = if (talking) AlarmRed else TextBright,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
                             )
                         }
                     }
                 }
+                shown.forEach { MiniTileIconBtn(it.icon, it.label, it.tint, it.bg, it.enabled, it.onClick) }
+                if (rest.isNotEmpty() && room > 0) MiniTileIconBtn(Icons.Outlined.MoreHoriz, "More for ${camera.label}", TextBright, CardDark, true) { moreOpen = true }
             }
-            MiniTileIconBtn(Icons.Outlined.History, "Look back", TextBright, CardDark, true, onScrub)
-            MiniTileIconBtn(
-                if (camera.hasPtz) Icons.Outlined.OpenWith else Icons.Outlined.Fullscreen,
-                if (camera.hasPtz) "PTZ & Live" else "Full screen",
-                TextBright,
-                CardDark,
-                true,
-                onFullScreen,
-            )
+            Box(Modifier.align(Alignment.BottomEnd)) {
+                DropdownMenu(moreOpen, { moreOpen = false }, containerColor = PanelDark) {
+                    rest.forEach { a ->
+                        DropdownMenuItem(
+                            text = { Text(a.label, color = TextBright, fontSize = 14.sp) },
+                            leadingIcon = { Icon(a.icon, contentDescription = null, tint = a.tint, modifier = Modifier.size(18.dp)) },
+                            enabled = a.enabled,
+                            onClick = { moreOpen = false; a.onClick() },
+                        )
+                    }
+                }
+                DropdownMenu(ttsMenuOpen, { ttsMenuOpen = false }, containerColor = PanelDark) {
+                    SPEAK_PHRASES.forEach { msg ->
+                        DropdownMenuItem(
+                            text = { Text(msg, color = TextBright, fontSize = 13.sp) },
+                            onClick = { ttsMenuOpen = false; onSpeakTts(msg) },
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1441,10 +1453,10 @@ private fun MiniTileIconBtn(
         color = bg,
         shape = RoundedCornerShape(6.dp),
         border = BorderStroke(1.dp, UniFiHairline),
-        modifier = Modifier.size(28.dp),
+        modifier = Modifier.size(36.dp, 40.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription = label, tint = if (enabled) tint else TextMuted.copy(alpha = 0.4f), modifier = Modifier.size(15.dp))
+            Icon(icon, contentDescription = label, tint = if (enabled) tint else TextMuted.copy(alpha = 0.4f), modifier = Modifier.size(17.dp))
         }
     }
 }

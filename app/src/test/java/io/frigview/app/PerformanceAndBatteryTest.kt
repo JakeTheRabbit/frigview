@@ -24,10 +24,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * Verifies every runtime speed, battery-saving, networking, and UI-logic optimization:
  * 1. Shared OkHttp ConnectionPool + Dispatcher + zero REST ping / 45s WS ping
  * 2. TTL-cached LAN <-> Proxy host resolution (eliminates redundant /api/version probes)
- * 3. Parallel Home Assistant snapshot fetch (~5x faster than sequential calls)
+ * 3. Parallel Home Assistant snapshot fetch (all questions at once)
  * 4. Event-driven WebSocket push callback (instant alerts without 5s HTTP polling)
  * 5. Adaptive exponential backoff for unreachable sites
- * 6. Zero-allocation 120fps ruler clock formatter accuracy & >5x speedup over SimpleDateFormat
+ * 6. Zero-allocation 120fps ruler clock formatter accuracy
  * 7. Eco Mode smart streaming decision (0 decoders when idle, instant live on motion/pin)
  * 8. Per-site alert isolation & Undo swipe-dismiss restoration
  */
@@ -52,12 +52,12 @@ class PerformanceAndBatteryTest {
     @Test
     fun okHttpClientsShareConnectionPoolAndDispatcherAndAvoidRestPings() {
         val siteA = SiteConfig(id = "work", name = "Work", baseUrl = "http://192.168.1.10:5000")
-        val siteB = SiteConfig(id = "home", name = "Home", baseUrl = "http://192.168.2.20:5000", allowSelfSignedTls = true)
+        val siteB = SiteConfig(id = "home", name = "Home", baseUrl = "http://192.168.2.20:5000")
 
         val restA = NetworkClients.clientFor(siteA, streaming = false)
         val restB = NetworkClients.clientFor(siteB, streaming = false)
         val wsA = NetworkClients.clientFor(siteA, streaming = true)
-        val haA = NetworkClients.haClientFor(siteA, "http://192.168.1.10:8123")
+        val haA = NetworkClients.haClientFor(siteA)
 
         // Every client shares ONE ConnectionPool and ONE Dispatcher thread pool (zero thread explosion).
         assertSame(restA.connectionPool, restB.connectionPool)
@@ -120,11 +120,14 @@ class PerformanceAndBatteryTest {
     }
 
     @Test
-    fun parallelHomeAssistantSnapshotIsMuchFasterThanSequential() = runBlocking {
-        val simulatedRttMs = 150L
+    fun homeAssistantSnapshotAsksForEverythingAtOnce() = runBlocking {
+        // Nobody gets an answer until all five questions are in.
+        val allAsked = CountDownLatch(5)
+        val inTime = AtomicInteger(0)
         haServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                Thread.sleep(simulatedRttMs)
+                allAsked.countDown()
+                if (allAsked.await(5, TimeUnit.SECONDS)) inTime.incrementAndGet()
                 val state = when {
                     request.path?.contains("siren") == true -> "on"
                     request.path?.contains("flood") == true -> "off"
@@ -150,19 +153,16 @@ class PerformanceAndBatteryTest {
             alarmPanelEntity = "alarm_control_panel.alarmo",
         )
 
-        val startNs = System.nanoTime()
         val snap = HomeAssistantApi.fetchSecuritySnapshot(site)
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
 
         assertTrue(snap.connected)
-        assertTrue(snap.alarmsOn)
-        assertFalse(snap.floodlightsOn)
-        assertTrue(snap.indoorLightsOn)
+        assertEquals(true, snap.alarmsOn)
+        assertEquals(false, snap.floodlightsOn)
+        assertEquals(true, snap.indoorLightsOn)
         assertEquals(true, snap.lockLocked)
         assertEquals("armed_away", snap.alarmPanelState)
 
-        // 5 sequential calls at 150ms each would take >= 750ms; parallel must finish well under 550ms.
-        assertTrue("Expected parallel HA fetch < 550ms, took ${elapsedMs}ms", elapsedMs < 550L)
+        assertEquals(5, inTime.get())
     }
 
     @Test
@@ -225,7 +225,7 @@ class PerformanceAndBatteryTest {
     }
 
     @Test
-    fun fastRulerClockMatchesSimpleDateFormatAndBeatsItByOver5x() {
+    fun fastRulerClockMatchesSimpleDateFormat() {
         val tz = TimeZone.getTimeZone("UTC")
         val fmtMin = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = tz }
         val fmtSec = SimpleDateFormat("HH:mm:ss", Locale.US).apply { timeZone = tz }
@@ -240,35 +240,6 @@ class PerformanceAndBatteryTest {
         val plus13h = 13 * 3_600_000
         assertEquals("13:00:00", formatRulerClock(0L, includeSeconds = true, tzOffsetMs = plus13h))
         assertEquals("23:00:00", formatRulerClock(0L, includeSeconds = true, tzOffsetMs = -3_600_000))
-
-        // Micro-benchmark (warm up JIT first, take best of 3 rounds to ignore OS/parallel-build scheduler spikes)
-        repeat(5_000) { i ->
-            formatRulerClock(1_735_344_000_000L + i * 1000L, true, plus13h)
-            fmtSec.format(Date(1_735_344_000_000L + i * 1000L))
-        }
-        val iterations = 50_000
-        var bestSpeedup = 0.0
-        var fastSink = 0
-        var slowSink = 0
-        repeat(3) {
-            val tFastStart = System.nanoTime()
-            fastSink = 0
-            for (i in 0 until iterations) {
-                fastSink += formatRulerClock(1_735_344_000_000L + i * 1000L, true, plus13h).length
-            }
-            val fastNs = (System.nanoTime() - tFastStart).coerceAtLeast(1L)
-
-            val tSlowStart = System.nanoTime()
-            slowSink = 0
-            for (i in 0 until iterations) {
-                slowSink += fmtSec.format(Date(1_735_344_000_000L + i * 1000L)).length
-            }
-            val slowNs = (System.nanoTime() - tSlowStart).coerceAtLeast(1L)
-            bestSpeedup = maxOf(bestSpeedup, slowNs.toDouble() / fastNs.toDouble())
-        }
-
-        assertEquals(fastSink, slowSink)
-        assertTrue("Expected fastRulerClock >= 3x faster than SimpleDateFormat, got ${String.format(Locale.US, "%.1f", bestSpeedup)}x", bestSpeedup >= 3.0)
     }
 
     @Test

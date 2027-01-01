@@ -2,6 +2,7 @@ package io.frigview.app
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -9,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,16 +38,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
     private val vm: MainViewModel by viewModels()
     private val isInPipModeState = MutableStateFlow(false)
     private val isUnlockedState = MutableStateFlow(true)
+    private val unlockError = MutableStateFlow<String?>(null)
     private var hiddenAtMs = 0L
+
+    // Registered here rather than in the dialog, which may be gone by the time a place is chosen.
+    private val saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { vm.writeBackup(it) }
 
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -57,25 +66,44 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (SettingsRepository.settings.value.biometricLockEnabled) {
+        // Settings that can't be read yet may well have the app lock on.
+        if (SettingsRepository.settings.value.biometricLockEnabled || SettingsRepository.locked.value) {
             isUnlockedState.value = false
         }
+        hideFromRecents(SettingsRepository.settings.value.biometricLockEnabled)
         handleNotificationIntent(intent)
         ensureNotificationPermissionAndService()
 
         setContent {
             val unlocked by isUnlockedState.collectAsState()
             val isInPip by isInPipModeState.collectAsState()
+            val settings by vm.settings.collectAsState()
+            val settingsLocked by vm.settingsLocked.collectAsState()
+            val unlockError by unlockError.collectAsState()
+            val backupToSave by vm.backupToSave.collectAsState()
 
-            LaunchedEffect(unlocked) {
-                if (!unlocked && SettingsRepository.settings.value.biometricLockEnabled) {
-                    triggerBiometric()
+            LaunchedEffect(backupToSave) {
+                val name = backupToSave ?: return@LaunchedEffect
+                vm.backupAskedWhere()
+                try {
+                    saveBackup.launch(name)
+                } catch (_: ActivityNotFoundException) {
+                    vm.backupFailed("This phone has no app to save files with.")
                 }
+            }
+            LaunchedEffect(Unit) {
+                vm.settings.map { it.biometricLockEnabled }.distinctUntilChanged().collect { hideFromRecents(it) }
+            }
+            LaunchedEffect(unlocked, settingsLocked) {
+                if (unlocked || settingsLocked) return@LaunchedEffect
+                if (SettingsRepository.settings.value.biometricLockEnabled) triggerBiometric() else isUnlockedState.value = true
             }
 
             FrigViewTheme {
-                if (!unlocked && SettingsRepository.settings.value.biometricLockEnabled) {
-                    BiometricLockOverlay(onRequestUnlock = { triggerBiometric() })
+                if (settingsLocked) {
+                    SettingsLockedScreen(onTryAgain = { vm.unlockSettings() }, onStartAgain = { vm.startAgain() })
+                } else if (!unlocked && settings.biometricLockEnabled) {
+                    BiometricLockOverlay(unlockError, onRequestUnlock = { triggerBiometric() })
                 } else {
                     FrigViewRoot(
                         vm = vm,
@@ -93,20 +121,33 @@ class MainActivity : FragmentActivity() {
         if (locked && hiddenAtMs > 0L && SystemClock.elapsedRealtime() - hiddenAtMs > RELOCK_AFTER_MS) {
             isUnlockedState.value = false
         }
-        // Keep camera pictures out of the recent apps list while the app lock is on.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(!locked)
+        vm.setForeground(true)
+        vm.unlockSettings()
+        lifecycleScope.launch(Dispatchers.IO) { MediaSaver.deleteOldCopies(applicationContext) }
+    }
+
+    /** Keeps camera pictures out of the recent apps list. Before Android 13 that also blocks the user's own screenshots. */
+    private fun hideFromRecents(hide: Boolean) {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> setRecentsScreenshotEnabled(!hide)
+            hide -> window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            else -> window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     override fun onStop() {
         super.onStop()
         hiddenAtMs = SystemClock.elapsedRealtime()
+        // Here rather than on a screen, so that it also happens behind the app lock.
+        if (!isChangingConfigurations) vm.setForeground(false)
     }
 
     private fun triggerBiometric() {
+        unlockError.value = null
         launchBiometricPrompt(
             activity = this,
             onSuccess = { isUnlockedState.value = true },
-            onError = { vm.showToast(it) },
+            onError = { unlockError.value = it },
         )
     }
 
@@ -174,6 +215,8 @@ private fun FrigViewRoot(
     val fullScreenTarget by vm.fullScreenTarget.collectAsState()
     val toast by vm.toast.collectAsState()
     val cameraFeatures by vm.cameraFeatures.collectAsState()
+    val settingsProblem by vm.settingsProblem.collectAsState()
+    val notice by vm.notice.collectAsState()
 
     var tab by remember { mutableIntStateOf(0) }
     val activeSite = settings.activeSite()
@@ -187,12 +230,19 @@ private fun FrigViewRoot(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
         lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }.distinctUntilChanged().collectLatest { inFront ->
-            vm.setForeground(inFront)
             if (!inFront) {
                 delay(3_000)
                 LivePlayers.stopAll()
             }
         }
+    }
+    // Looked at again on every return, as the user may have been to Android's settings.
+    val context = LocalContext.current
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    val prefs = settings.notifPrefs
+    val alertsBlocked = remember(lifecycleState, prefs) { if (prefs.enabled) AlertMonitorService.blockedReason(context, prefs) else null }
+    LaunchedEffect(prefs.enabled, alertsBlocked) {
+        if (prefs.enabled && alertsBlocked == null) AlertMonitorService.syncRunning(context, true)
     }
     LaunchedEffect(tab) {
         vm.setActiveTab(tab)
@@ -222,6 +272,7 @@ private fun FrigViewRoot(
                     isInPipMode = isInPipMode,
                     onEnterPip = onEnterPip,
                     startTalking = f.talk,
+                    onTalkStarted = { vm.talkStarted() },
                     features = cameraFeatures["${f.siteId}:${f.camera}"].orEmpty(),
                     onSetFeature = { feature, on -> vm.setCameraFeature(f.siteId, f.camera, feature, on) },
                     onOpenScrub = { vm.openScrub(f.siteId, f.camera) },
@@ -253,6 +304,7 @@ private fun FrigViewRoot(
             else -> {
                 Scaffold(
                     containerColor = BgDark,
+                    contentWindowInsets = screenEdges(),
                     topBar = {
                         AppHeader(
                             title = listOf("FrigView", "Home", "Review", "Settings")[tab],
@@ -266,88 +318,99 @@ private fun FrigViewRoot(
                     },
                     bottomBar = { BottomNav(tab, activeAlertCount) { tab = it } },
                 ) { innerPadding ->
-                    Box(Modifier.fillMaxSize().padding(innerPadding)) {
-                        when (tab) {
-                            0 -> SwipeableLiveWallScreen(
-                                settings = settings,
-                                cameras = cameras,
-                                events = events,
-                                activeMotion = activeMotion,
-                                haState = haState,
-                                reconnectEpoch = reconnectEpoch,
-                                onSwitchSite = { vm.switchSite(it) },
-                                onCycleGrid = { vm.setGridColumns(settings.gridColumns % 3 + 1) },
-                                onToggleEco = { vm.toggleEcoMode() },
-                                onRefresh = { vm.refreshAllSites() },
-                                onOpenSettings = { tab = 3 },
-                                onOpenReview = { tab = 2 },
-                                onToggleFloodlights = { vm.toggleFloodlights(it) },
-                                onToggleAlarms = { vm.toggleAlarms(it) },
-                                onToggleFavorite = { sId, cam -> vm.toggleFavoriteCamera(sId, cam) },
-                                onToggleHideCamera = { sId, cam -> vm.toggleCameraHidden(sId, cam) },
-                                onShowAllCameras = { sId -> vm.showAllCameras(sId) },
-                                onDismissAlert = { vm.dismissAlert(it) },
-                                onTalk = { sId, cam -> vm.openFullScreen(sId, cam, talk = true) },
-                                onOpenScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
-                                onOpenFullScreen = { sId, cam -> vm.openFullScreen(sId, cam) },
-                            )
-                            1 -> OutdoorSecurityScreen(
-                                site = activeSite,
-                                cameras = activeCams,
-                                motion = activeMotion[activeSite.id].orEmpty(),
-                                haState = activeHa,
-                                reconnectEpoch = reconnectEpoch,
-                                onOpenSettings = { tab = 3 },
-                                onSaveSite = { vm.updateSiteConfig(it) },
-                                onSaveHomeLayout = { order, sizes -> vm.saveHomeLayout(activeSite.id, order, sizes) },
-                                onToggleAlarms = { vm.toggleAlarms(activeSite.id) },
-                                onToggleFloodlights = { vm.toggleFloodlights(activeSite.id) },
-                                onToggleCameraLight = { cam -> vm.toggleCameraLight(activeSite.id, cam) },
-                                onToggleCameraSiren = { cam -> vm.toggleCameraSiren(activeSite.id, cam) },
-                                onSetLock = { lock, second -> vm.setLock(activeSite.id, lock, secondDoor = second) },
-                                onSpeakTts = { msg -> vm.speakCameraTts(activeSite.id, msg) },
-                                onToast = { vm.showToast(it) },
-                                onOpenScrub = { cam, ts -> vm.openScrub(activeSite.id, cam, ts) },
-                                onOpenFullScreen = { cam -> vm.openFullScreen(activeSite.id, cam) },
-                            )
-                            2 -> ReviewScreen(
-                                settings = settings,
-                                cameras = activeCams,
-                                onScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
-                                onMarkKnownAlert = vm::markKnownFromAlert,
-                                onMarkKnownEvent = vm::markKnownFromEvent,
-                                onToggleRetain = { ev, cb -> vm.toggleEventRetain(ev, cb) },
-                                onDeleteEvent = { ev, cb -> vm.deleteEvent(ev, cb) },
-                                onSnooze = { mins -> vm.snoozeAlerts(mins) },
-                                onSilenceCamera = { sId, cam, mins -> vm.silenceCamera(sId, cam, mins) },
-                                onDismiss = { vm.dismissAlert(it) },
-                                onDismissAll = { vm.dismissAllAlerts(activeSite.id) },
-                                onToast = { vm.showToast(it) },
-                            )
-                            3 -> SettingsScreen(
-                                settings = settings,
-                                cameras = cameras,
-                                cameraFeatures = cameraFeatures,
-                                siteStats = siteStats,
-                                onRefreshStats = { vm.refreshStats(it) },
-                                onAddSite = { vm.addSite(it) },
-                                onRemoveSite = { vm.removeSite(it) },
-                                onSaveSite = { vm.updateSiteConfig(it) },
-                                onToggleAutoTop = { vm.toggleAutoBringToTop() },
-                                onToggleBiometric = { vm.toggleBiometricLock(it) },
-                                onMoveCameraOrder = { sId, cam, delta -> vm.moveCameraOrder(sId, cam, delta) },
-                                onToggleHideCamera = { sId, cam -> vm.toggleCameraHidden(sId, cam) },
-                                onSetFeature = { sId, cam, feat, on -> vm.setCameraFeature(sId, cam, feat, on) },
-                                onImportConfig = { vm.importConfigJson(it) },
-                                onUpdateNotif = { vm.updateNotifPrefs(it) },
-                                onSilenceCamera = { sId, cam, mins -> vm.silenceCamera(sId, cam, mins) },
-                                onAddPlate = { p, l -> vm.addAllowedPlate(p, l) },
-                                onRemovePlate = { vm.removeAllowedPlate(it) },
-                                onCaptureParked = { sId, cam, lbl -> vm.captureParkedCar(sId, cam, lbl) },
-                                onImportPhoto = { uri, lbl, plate -> vm.importCarPhoto(uri, lbl, plate) },
-                                onRemoveCar = { vm.removeAllowedCar(it) },
-                                onToast = { vm.showToast(it) },
-                            )
+                    Column(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
+                        settingsProblem?.let { Notice(it, "OK") { SettingsRepository.dismissProblem() } }
+                        notice?.let { Notice(it.text, "OK", bad = it.bad) { vm.dismissNotice() } }
+                        alertsBlocked?.let { Notice(it, "Settings") { openNotificationSettings(context) } }
+                        // Told here too, as the monitor's own notification is easy to miss.
+                        val silent = if (!prefs.enabled || !prefs.outdoorOnly) null else settings.sites.firstOrNull { s ->
+                            s.notificationsEnabled && cameras[s.id].orEmpty().let { cams -> cams.isNotEmpty() && cams.none { it.isOutdoor } }
+                        }
+                        if (silent != null && tab != 3) Notice("No alerts from ${silent.name}: choose its outdoor cameras first.", "Choose") { tab = 3 }
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            when (tab) {
+                                0 -> SwipeableLiveWallScreen(
+                                    settings = settings,
+                                    cameras = cameras,
+                                    events = events,
+                                    activeMotion = activeMotion,
+                                    haState = haState,
+                                    reconnectEpoch = reconnectEpoch,
+                                    onSwitchSite = { vm.switchSite(it) },
+                                    onCycleGrid = { vm.setGridColumns(settings.gridColumns % 3 + 1) },
+                                    onToggleEco = { vm.toggleEcoMode() },
+                                    onRefresh = { vm.refreshAllSites() },
+                                    onOpenSettings = { tab = 3 },
+                                    onOpenReview = { tab = 2 },
+                                    onToggleFloodlights = { vm.toggleFloodlights(it) },
+                                    onToggleAlarms = { vm.toggleAlarms(it) },
+                                    onToggleFavorite = { sId, cam -> vm.toggleFavoriteCamera(sId, cam) },
+                                    onToggleHideCamera = { sId, cam -> vm.toggleCameraHidden(sId, cam) },
+                                    onShowAllCameras = { sId -> vm.showAllCameras(sId) },
+                                    onDismissAlert = { vm.dismissAlert(it) },
+                                    onTalk = { sId, cam -> vm.openFullScreen(sId, cam, talk = true) },
+                                    onOpenScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
+                                    onOpenFullScreen = { sId, cam -> vm.openFullScreen(sId, cam) },
+                                )
+                                1 -> OutdoorSecurityScreen(
+                                    site = activeSite,
+                                    cameras = activeCams,
+                                    motion = activeMotion[activeSite.id].orEmpty(),
+                                    haState = activeHa,
+                                    reconnectEpoch = reconnectEpoch,
+                                    onOpenSettings = { tab = 3 },
+                                    onSaveSite = { vm.updateSiteConfig(it) },
+                                    onSaveHomeLayout = { order, sizes -> vm.saveHomeLayout(activeSite.id, order, sizes) },
+                                    onToggleAlarms = { vm.toggleAlarms(activeSite.id) },
+                                    onToggleFloodlights = { vm.toggleFloodlights(activeSite.id) },
+                                    onToggleCameraLight = { cam -> vm.toggleCameraLight(activeSite.id, cam) },
+                                    onToggleCameraSiren = { cam -> vm.toggleCameraSiren(activeSite.id, cam) },
+                                    onSetLock = { lock, second -> vm.setLock(activeSite.id, lock, secondDoor = second) },
+                                    onSpeakTts = { msg -> vm.speakCameraTts(activeSite.id, msg) },
+                                    onToast = { vm.showToast(it) },
+                                    onOpenScrub = { cam, ts -> vm.openScrub(activeSite.id, cam, ts) },
+                                    onOpenFullScreen = { cam -> vm.openFullScreen(activeSite.id, cam) },
+                                )
+                                2 -> ReviewScreen(
+                                    settings = settings,
+                                    cameras = activeCams,
+                                    onScrub = { sId, cam, ts -> vm.openScrub(sId, cam, ts) },
+                                    onMarkKnownAlert = vm::markKnownFromAlert,
+                                    onMarkKnownEvent = vm::markKnownFromEvent,
+                                    onToggleRetain = { ev, cb -> vm.toggleEventRetain(ev, cb) },
+                                    onDeleteEvent = { ev, cb -> vm.deleteEvent(ev, cb) },
+                                    onSnooze = { mins -> vm.snoozeAlerts(mins) },
+                                    onSilenceCamera = { sId, cam, mins -> vm.silenceCamera(sId, cam, mins) },
+                                    onDismiss = { vm.dismissAlert(it) },
+                                    onDismissAll = { vm.dismissAllAlerts(activeSite.id) },
+                                    onToast = { vm.showToast(it) },
+                                )
+                                3 -> SettingsScreen(
+                                    settings = settings,
+                                    cameras = cameras,
+                                    cameraFeatures = cameraFeatures,
+                                    siteStats = siteStats,
+                                    onRefreshStats = { vm.refreshStats(it) },
+                                    onAddSite = { vm.addSite(it) },
+                                    onRemoveSite = { vm.removeSite(it) },
+                                    onSaveSite = { vm.updateSiteConfig(it) },
+                                    onToggleAutoTop = { vm.toggleAutoBringToTop() },
+                                    onToggleBiometric = { vm.toggleBiometricLock(it) },
+                                    onMoveCameraOrder = { sId, cam, delta -> vm.moveCameraOrder(sId, cam, delta) },
+                                    onToggleHideCamera = { sId, cam -> vm.toggleCameraHidden(sId, cam) },
+                                    onSetFeature = { sId, cam, feat, on -> vm.setCameraFeature(sId, cam, feat, on) },
+                                    onBackup = { vm.makeBackup(it) },
+                                    onImportConfig = { vm.importConfigJson(it) },
+                                    onUpdateNotif = { vm.updateNotifPrefs(it) },
+                                    onSilenceCamera = { sId, cam, mins -> vm.silenceCamera(sId, cam, mins) },
+                                    onAddPlate = { p, l, sId -> vm.addAllowedPlate(p, l, sId) },
+                                    onRemovePlate = { vm.removeAllowedPlate(it) },
+                                    onCaptureParked = { sId, cam, lbl -> vm.captureParkedCar(sId, cam, lbl) },
+                                    onImportPhoto = { uri, lbl, plate -> vm.importCarPhoto(uri, lbl, plate) },
+                                    onRemoveCar = { vm.removeAllowedCar(it) },
+                                    onToast = { vm.showToast(it) },
+                                )
+                            }
                         }
                     }
                 }
@@ -401,11 +464,24 @@ private fun FrigViewRoot(
     }
 }
 
+/** Something the user has to know about, until it is dealt with. */
+@Composable
+private fun Notice(text: String, action: String, bad: Boolean = true, onAction: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().background(if (bad) DestructiveBg else CardDark).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(text, color = TextBright, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.weight(1f))
+        ShButton(action, onAction)
+    }
+}
+
 @Composable
 private fun BottomNav(tab: Int, alertCount: Int, onSelect: (Int) -> Unit) {
     Column(Modifier.fillMaxWidth().background(PanelDark)) {
         ShDivider()
-        Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 4.dp)) {
+        Row(Modifier.fillMaxWidth().windowInsetsPadding(screenEdges().only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).padding(vertical = 4.dp)) {
             listOf(
                 Triple(0, Icons.Outlined.Videocam, "Live"),
                 Triple(2, Icons.Outlined.Notifications, "Review"),

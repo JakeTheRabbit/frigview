@@ -27,7 +27,10 @@ data class SiteConfig(
     val proxyBasicPass: String = "",
     val clientCertPath: String = "",
     val clientCertPassword: String = "",
-    val allowSelfSignedTls: Boolean = false,
+    /** Certificates the user accepted by hand: "host:port" to SHA-256 fingerprint. */
+    val trustedCerts: Map<String, String> = emptyMap(),
+    /** The user agreed to send logins without encryption inside their own network. */
+    val allowHttp: Boolean = false,
     val haUrl: String = "",
     val haExternalUrl: String = "",
     val haToken: String = "",
@@ -80,15 +83,18 @@ data class RecordingSegment(
 
 data class HaSecuritySnapshot(
     val connected: Boolean = false,
-    val alarmsOn: Boolean = false,
-    val floodlightsOn: Boolean = false,
-    val indoorLightsOn: Boolean = false,
+    /** Null in all of these is "not known", which is never the same as off. */
+    val alarmsOn: Boolean? = null,
+    val floodlightsOn: Boolean? = null,
+    val indoorLightsOn: Boolean? = null,
     val lockLocked: Boolean? = null,
     val secondLockLocked: Boolean? = null,
     val cameraLightsOn: Map<String, Boolean> = emptyMap(),
     val cameraSirensOn: Map<String, Boolean> = emptyMap(),
     val alarmPanelState: String? = null,
     val busy: Boolean = false,
+    /** Why there is no connection, when that is something to put right in Settings. */
+    val problem: String? = null,
 )
 
 data class FrigateEvent(
@@ -122,6 +128,8 @@ data class AllowedPlate(
     val plate: String,
     val label: String = "",
     val notifyOnMatch: Boolean = false,
+    /** Null means every server. Entries saved before this existed are like that. */
+    val siteId: String? = null,
 )
 
 @Serializable
@@ -161,6 +169,13 @@ data class PendingAlert(
     val endTimeSec: Long? = null,
 )
 
+/**
+ * Which of a server's events have been looked at: all up to [until] in Frigate's own time, and [recent] by ID.
+ * [startedAt] is when alerts were switched on, for as long as the server hasn't been reached since.
+ */
+@Serializable
+data class AlertProgress(val until: Double, val recent: List<String> = emptyList(), val startedAt: Double? = null)
+
 @Serializable
 data class NotificationPrefs(
     val enabled: Boolean = false,
@@ -177,8 +192,6 @@ data class NotificationPrefs(
     val mutedCameras: Set<String> = emptySet(),
     val snoozeUntilEpochSec: Long = 0L,
     val snoozedCameras: Map<String, Long> = emptyMap(),
-    val trustedWifiSsids: List<String> = emptyList(),
-    val autoMuteOnTrustedWifi: Boolean = false,
 )
 
 @Serializable
@@ -198,6 +211,8 @@ data class AppSettings(
     val favoriteCameras: List<String> = emptyList(), // "siteId:cameraId"
     val hiddenCameras: Set<String> = emptySet(), // "siteId:cameraId" hidden from main live view
     val customCameraOrder: Map<String, List<String>> = emptyMap(), // siteId -> ordered cameraIds
+    /** By server. Lets alerts pick up where they were after a restart or a lost connection. */
+    val alertProgress: Map<String, AlertProgress> = emptyMap(),
 ) {
     fun activeSite(): SiteConfig =
         sites.firstOrNull { it.id == activeSiteId } ?: sites.firstOrNull() ?: defaultPrimarySite()

@@ -44,6 +44,9 @@ import kotlin.math.roundToInt
  */
 val VERTICAL_ZOOM_SPANS_MS = SCRUB_ZOOM_LEVELS.map { it.spanMs to it.label }
 
+/** How far across the timeline the strip with recordings and markers is. */
+private const val SPINE_X = 0.34f
+
 /**
  * Authentic UniFi Protect-style Vertical Scrolling Timeline (styled in shadcn Dark Zinc):
  * - Newer time at TOP, older time scrolling smoothly DOWN (just swipe UP with one thumb to go backwards!)
@@ -79,6 +82,8 @@ fun VerticalScrubTimeline(
     val latestOnScrub by rememberUpdatedState(onScrubToMs)
     val latestOnPinch by rememberUpdatedState(onPinchZoom)
     val latestSpanMs by rememberUpdatedState(viewSpanMs)
+    val latestEvents by rememberUpdatedState(events)
+    val latestOnSelect by rememberUpdatedState(onSelectEvent)
     var heightPx by remember { mutableIntStateOf(1) }
 
     // Top of viewport is slightly newer than playhead; bottom is older (past) footage!
@@ -136,53 +141,69 @@ fun VerticalScrubTimeline(
                     var moved = false
                     var pinched = false
                     var upConsumed = down.isConsumed
+                    var dragging = false
+                    // Whoever hears that a drag began holds the clock still until it hears the end.
+                    fun endDrag() {
+                        if (dragging) latestOnScrub(lastEpochMs, false)
+                        dragging = false
+                    }
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) {
-                            if (event.changes.any { it.isConsumed }) upConsumed = true
-                            break
-                        }
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                if (event.changes.any { it.isConsumed }) upConsumed = true
+                                break
+                            }
 
-                        if (pressed.size >= 2) {
-                            val zoom = event.calculateZoom()
-                            val nowWall = System.currentTimeMillis()
-                            if (abs(zoom - 1f) > 0.06f) {
+                            if (pressed.size >= 2) {
                                 pinched = true
-                                if (nowWall - lastPinchStepWallMs >= 160L) {
+                                endDrag()
+                                val zoom = event.calculateZoom()
+                                val nowWall = System.currentTimeMillis()
+                                if (abs(zoom - 1f) > 0.06f && nowWall - lastPinchStepWallMs >= 160L) {
                                     lastPinchStepWallMs = nowWall
                                     latestOnPinch(zoom)
                                 }
+                                pressed.forEach { it.consume() }
+                                continue
                             }
-                            pressed.forEach { it.consume() }
-                            continue
-                        }
 
-                        if (!pinched) {
-                            val change = pressed.first()
-                            val dy = change.position.y - startDragY
-                            if (abs(dy) > 6f) moved = true
-                            if (moved) {
-                                // Swipe UP (dy < 0) pulls older past footage UP under the playhead!
-                                // Swipe DOWN (dy > 0) moves forward toward LIVE!
-                                val h = size.height.toFloat().coerceAtLeast(1f)
-                                val deltaMs = ((dy / h) * latestSpanMs).toLong()
-                                val raw = baseEpochMs + deltaMs
-                                val snapped = if (latestSpanMs <= 15_000L) (raw / 33L) * 33L else raw
-                                lastEpochMs = snapped
-                                latestOnScrub(snapped, true)
-                                change.consume()
+                            if (!pinched) {
+                                val change = pressed.first()
+                                val dy = change.position.y - startDragY
+                                if (!moved && abs(dy) > viewConfiguration.touchSlop) {
+                                    // Starts from here, so the timeline doesn't leap by what it took to be sure.
+                                    moved = true
+                                    startDragY = change.position.y
+                                    baseEpochMs = latestCurrentMs
+                                }
+                                if (moved) {
+                                    // Swipe UP (dy < 0) pulls older past footage UP under the playhead!
+                                    // Swipe DOWN (dy > 0) moves forward toward LIVE!
+                                    val h = size.height.toFloat().coerceAtLeast(1f)
+                                    val deltaMs = (((change.position.y - startDragY) / h) * latestSpanMs).toLong()
+                                    val raw = baseEpochMs + deltaMs
+                                    val snapped = if (latestSpanMs <= 15_000L) (raw / 33L) * 33L else raw
+                                    lastEpochMs = snapped
+                                    dragging = true
+                                    latestOnScrub(snapped, true)
+                                    change.consume()
+                                }
                             }
                         }
+                    } finally {
+                        endDrag()
                     }
 
-                    if (moved && !pinched) {
-                        latestOnScrub(lastEpochMs, false)
-                    } else if (!moved && !pinched && !upConsumed) {
+                    if (!moved && !pinched && !upConsumed) {
                         // Tapping anywhere on the timeline (continuous or motion) jumps straight to that timestamp!
                         val tappedMs = timelineYToEpochMs(startDragY, size.height, latestTopEpochMs, latestSpanMs)
-                        latestOnScrub(tappedMs, false)
+                        // The markers are smaller than a fingertip, so on their strip the closest one is what was meant.
+                        val onStrip = abs(down.position.x - size.width * SPINE_X) <= 24.dp.toPx()
+                        val marked = if (onStrip) eventNear(tappedMs, latestEvents, (14.dp.toPx() / size.height.coerceAtLeast(1) * latestSpanMs).toLong()) else null
+                        if (marked != null) latestOnSelect(marked) else latestOnScrub(tappedMs, false)
                     }
                 }
             }
@@ -194,7 +215,7 @@ fun VerticalScrubTimeline(
             val span = viewSpanMs.coerceAtLeast(1000L).toFloat()
             fun yOf(ms: Long): Float = ((topEpochMs - ms).toFloat() / span) * h
 
-            val spineX = w * 0.34f
+            val spineX = w * SPINE_X
             val iconCenterX = w * 0.50f
             val thumbLeftX = w * 0.62f
 

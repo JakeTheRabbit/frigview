@@ -68,8 +68,11 @@ object LivePlayers {
     private var ranOut = false
     private val limit get() = if (recordings == 0) MAX_PLAYERS else if (ranOut) 0 else MAX_BESIDE_RECORDING
 
-    private fun keyOf(site: SiteConfig, stream: String, epoch: Int) = listOf(
-        site.id, site.baseUrl, site.externalUrl, site.rtspBaseUrl, site.clientCertPath, site.customHeaders, stream, epoch,
+    /** Everything a connection depends on. With any of it changed, a running one no longer fits. */
+    fun keyOf(site: SiteConfig, stream: String, epoch: Int): List<Any?> = listOf(
+        site.id, site.baseUrl, site.externalUrl, site.rtspBaseUrl, site.username, site.password, site.customHeaders,
+        site.proxyBasicUser, site.proxyBasicPass, site.clientCertPath, site.clientCertPassword, site.trustedCerts, site.allowHttp,
+        stream, epoch,
     )
 
     fun take(context: Context, site: SiteConfig, stream: String, epoch: Int, mute: Boolean): Live {

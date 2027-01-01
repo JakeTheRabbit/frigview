@@ -19,7 +19,7 @@ class LogicTest {
     private fun match(
         s: AppSettings, isPerson: Boolean = false, plate: String? = null, name: String? = null,
         box: List<Float>? = null, camera: String = "Gate", site: String = "home",
-    ) = matchKnownEntity(s, site, camera, isPerson, plate, name, null, box)
+    ) = matchKnownEntity(s, site, camera, isPerson, plate, name, box)
 
     private fun known(parked: Boolean = false, person: Boolean = false, plate: String? = null) = AppSettings(
         allowedCars = listOf(
@@ -125,6 +125,38 @@ class LogicTest {
         assertEquals(90_000L, stepOverGap(101_000, 90_000, segs)) // earlier window: left alone
     }
 
+    @Test fun separateClipsDoNotDriftApart() {
+        // Three hundred clips of 10.6 s with nothing in between, as a camera that only records movement leaves behind.
+        val segs = clipSegments((0 until 300).map { 1000.0 + it * 20 to 1010.6 + it * 20 }, 1000, 8200)
+        val inTheLast = 1_000_000L + 299 * 20_000L + 3000L
+        // Frigate cuts each length down to whole milliseconds as well, so one per clip is as close as it gets.
+        assertEquals(299 * 10_600.0 + 3000, epochMsToVodMs(inTheLast, 1000, segs, 300 * 10_600L).toDouble(), 300.0)
+        assertEquals(inTheLast.toDouble(), vodMsToEpochMs(299 * 10_600L + 3000L, 1000, segs, 300 * 10_600L).toDouble(), 300.0)
+    }
+
+    @Test fun lettingGoWhereNothingWasRecordedGoesToTheNearestClip() {
+        // One clip in two pieces, then a long one.
+        val segs = clipSegments(listOf(1000.0 to 1010.0, 1010.0 to 1020.0, 2000.0 to 2300.0), 0, 7200)
+        assertEquals(1_000_000L, nearestClip(1_100_000, segs, 3_600_000)) // just after a short clip: all of it
+        assertEquals(2_000_000L, nearestClip(1_900_000, segs, 3_600_000)) // just before the next one: its start
+        assertEquals(2_270_000L, nearestClip(2_400_000, segs, 3_600_000)) // after a long one: its last half minute
+        assertEquals(1_005_000L, nearestClip(1_005_000, segs, 3_600_000)) // on a clip: left alone
+        assertEquals(1_000_000L, nearestClip(1_021_000, segs, 3_600_000)) // a second too late: not the next clip, far away
+        val seam = clipSegments(listOf(1000.0 to 1010.0, 1011.0 to 1020.0), 0, 7200)
+        assertEquals(1_011_000L, nearestClip(1_010_200, seam, 3_600_000)) // between two pieces: carries on
+        assertNull(nearestClip(6_500_000, segs, 3_600_000)) // too far to be what was meant
+        assertNull(nearestClip(1_100_000, emptyList(), 3_600_000))
+    }
+
+    @Test fun tappingNearAMarkerPicksWhatItMarks() {
+        fun ev(id: String, start: Double, end: Double?) = FrigateEvent(id = id, siteId = "HOME", camera = "Gate", label = "person", startTime = start, endTime = end)
+        val events = listOf(ev("a", 1000.0, 1010.0), ev("b", 1100.0, null), ev("parked", 5000.0, 9000.0))
+        assertEquals("a", eventNear(1_040_000, events, 60_000)?.id)
+        assertEquals("b", eventNear(1_060_000, events, 60_000)?.id)
+        assertNull(eventNear(1_300_000, events, 60_000))
+        assertNull(eventNear(7_000_000, events, 60_000)) // halfway up a long one: that very moment
+    }
+
     @Test fun videoThatStartsOnAnEarlierKeyframeIsAllowedFor() {
         val segs = clipSegments(listOf(93.0 to 113.0), 100, 200)
         // 13 s asked for, 15 s delivered: the video starts at 98 s.
@@ -156,6 +188,18 @@ class LogicTest {
         assertFalse(evil.keepingSecretsOf(full).toString().contains("pw"))
     }
 
+    @Test fun anAddressThatOnlyLooksLikeMineGetsNoLogins() {
+        val https = full.copy(baseUrl = "https://frigate.home", externalUrl = "", rtspBaseUrl = "rtsp://frigate.home:8554", haUrl = "https://ha.home")
+        fun mine(host: String) = listOf("https://evil.com/@$host", "https://evil.com#@$host", "https://evil.com?@$host", "https://evil.com\\@$host", "evil.com/@$host")
+        for ((frigate, ha) in mine("frigate.home").zip(mine("ha.home"))) {
+            val got = https.withoutSecrets().copy(baseUrl = frigate, haUrl = ha, rtspBaseUrl = "rtsp://evil.com/@frigate.home:8554").keepingSecretsOf(https)
+            assertFalse("$frigate got $got", got.toString().contains("pw"))
+        }
+        // Written another way, but the same server.
+        assertEquals("pw2", https.withoutSecrets().copy(baseUrl = "HTTPS://Frigate.home:443/").keepingSecretsOf(https).password)
+        assertEquals("evil.com/@frigate.home", withoutLogin("https://evil.com/@frigate.home").removePrefix("https://"))
+    }
+
     @Test fun xgViewExportBecomesTwoSites() {
         val json = Json { ignoreUnknownKeys = true }
         val raw = """{"workSite":{"id":"WORK","name":"Work","baseUrl":"https://192.168.1.10:8971","username":"admin","password":"pw"},
@@ -165,8 +209,7 @@ class LogicTest {
         val s = migrateSettings(json.decodeFromJsonElement<AppSettings>(xgViewToFrigView(json.parseToJsonElement(raw).jsonObject)))
         assertEquals(listOf("WORK", "HOME"), s.sites.map { it.id })
         assertEquals("pw", s.sites[0].password)
-        assertTrue(s.sites[0].allowSelfSignedTls)
-        assertFalse(s.sites[1].allowSelfSignedTls)
+        assertTrue(s.sites.all { it.trustedCerts.isEmpty() && !it.allowHttp })
         assertEquals("lock.front_door" to "", s.sites[0].lockEntity to s.sites[1].lockEntity)
         assertEquals(listOf(false, true), s.sites.map { it.notificationsEnabled })
         assertEquals("Home", s.activeSite().name)
@@ -280,13 +323,16 @@ class LogicTest {
     @Test fun oldSettingsAreMadeSafeOnce() {
         val old = AppSettings(
             sites = listOf(
-                SiteConfig("a", "A", baseUrl = "http://192.168.1.5:5000", allowSelfSignedTls = true),
-                SiteConfig("b", "B", baseUrl = "https://192.168.1.5:8971", allowSelfSignedTls = true),
+                SiteConfig("a", "A", baseUrl = "http://192.168.1.5:5000"),
+                SiteConfig("b", "B", baseUrl = "frigate.home"),
             ),
             allowedCars = listOf(AllowedCar("known-1", "x", "a", isParked = true), AllowedCar("parked-1", "y", "a", isParked = true)),
         )
         val new = migrateSettings(old)
-        assertEquals(listOf(false, true), new.sites.map { it.allowSelfSignedTls })
+        // Only the address without a scheme was ever tried over http unasked.
+        assertEquals(listOf(false, true), new.sites.map { it.allowHttp })
+        // No cameras were chosen, so these alerts came from all of them.
+        assertFalse(new.notifPrefs.outdoorOnly)
         assertEquals(listOf(false, true), new.allowedCars.map { it.isParked })
         assertEquals(new, migrateSettings(new))
     }
@@ -438,5 +484,20 @@ class LogicTest {
         assertEquals(listOf("driveway", "gate"), rows[1].items.map { it.first.id })
         assertTrue(rows[1].items[0].second.colWeight > rows[1].items[1].second.colWeight)
         assertEquals(listOf("yard"), rows[2].items.map { it.first.id })
+    }
+
+    @Test fun onAPhoneOnItsSideTheCamerasStandNextToEachOther() {
+        val cams = List(6) { CameraInfo("c$it", "C$it", "c${it}_sub", "c$it", true) }
+        assertEquals(listOf(4), packHomeConsoleRows(cams.take(4), mapOf("c0" to "WIDE"), short = true).map { it.items.size })
+        assertEquals(listOf(3, 3), packHomeConsoleRows(cams, emptyMap(), short = true).map { it.items.size })
+        assertEquals(cams, packHomeConsoleRows(cams, mapOf("c1" to "WIDE"), short = true).flatMap { r -> r.items.map { it.first } })
+    }
+
+    @Test fun errorsWhileTalkingNeverRepeatAnAddress() {
+        val secret = "rtsp://admin:hunter2@cam 1:8554"
+        val bad = runCatching { java.net.URI(secret) }.exceptionOrNull()!!
+        assertTrue("hunter2" in bad.message!!)
+        for (e in listOf(bad, java.io.IOException(secret), IllegalStateException(secret))) assertFalse("hunter2" in whyNoTalk(e))
+        assertEquals("the microphone didn't start", whyNoTalk(TalkRefused("the microphone didn't start")))
     }
 }

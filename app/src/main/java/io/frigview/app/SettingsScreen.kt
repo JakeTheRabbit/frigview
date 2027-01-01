@@ -1,7 +1,6 @@
 package io.frigview.app
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -14,7 +13,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.AlertDialog
@@ -27,13 +28,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -51,17 +56,19 @@ fun SettingsScreen(
     onMoveCameraOrder: (String, String, Int) -> Unit,
     onToggleHideCamera: (String, String) -> Unit,
     onSetFeature: (String, String, String, Boolean) -> Unit,
+    onBackup: (String) -> Unit,
     onImportConfig: (String) -> Unit,
     onUpdateNotif: ((NotificationPrefs) -> NotificationPrefs) -> Unit,
     onSilenceCamera: (String, String, Int) -> Unit,
-    onAddPlate: (String, String) -> Unit,
-    onRemovePlate: (String) -> Unit,
+    onAddPlate: (String, String, String?) -> Unit,
+    onRemovePlate: (AllowedPlate) -> Unit,
     onCaptureParked: (String, String, String) -> Unit,
     onImportPhoto: (Uri, String, String) -> Unit,
     onRemoveCar: (String) -> Unit,
     onToast: (String) -> Unit,
 ) {
     var showConfigDialog by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf<Pair<String, Int>?>(null) }
     val site = settings.activeSite()
     val cams = cameras[site.id].orEmpty()
 
@@ -75,6 +82,7 @@ fun SettingsScreen(
         items(settings.sites, key = { it.id }) { s ->
             SiteEditorCard(
                 site = s,
+                cams = cameras[s.id].orEmpty(),
                 canRemove = settings.sites.size > 1,
                 onSave = onSaveSite,
                 onRemove = { onRemoveSite(s.id) },
@@ -83,7 +91,6 @@ fun SettingsScreen(
         item { ShButton("Add another Frigate server", { onAddSite("") }, Modifier.fillMaxWidth(), icon = Icons.Outlined.Add) }
 
         item { AlertsCard(settings.notifPrefs, site, cams, onUpdateNotif, onSilenceCamera) }
-        item { TrustedWifiCard(settings.notifPrefs, onUpdateNotif, onToast) }
         item { KnownCard(settings, site, cams, onAddPlate, onRemovePlate, onCaptureParked, onImportPhoto, onRemoveCar) }
 
         if (cams.isNotEmpty()) {
@@ -127,15 +134,24 @@ fun SettingsScreen(
             ShCard {
                 ShCardTitle("This phone")
                 SettingSwitch("App lock", "Asks for your fingerprint, face or PIN when you open or come back to FrigView.", settings.biometricLockEnabled, onCheckedChange = onToggleBiometric)
-                ShButton("Move settings to another phone", { showConfigDialog = true }, Modifier.fillMaxWidth(), icon = Icons.Outlined.QrCode2)
+                ShButton("Back up or move settings", { showConfigDialog = true }, Modifier.fillMaxWidth(), icon = Icons.Outlined.QrCode2)
             }
         }
         item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ShButton("Privacy policy", { reading = "Privacy policy" to R.raw.privacy }, Modifier.weight(1f))
+                ShButton("Open-source licences", { reading = "Open-source licences" to R.raw.licences }, Modifier.weight(1.3f))
+            }
             Text("FrigView ${BuildConfig.VERSION_NAME}", color = TextMuted, fontSize = 13.sp, modifier = Modifier.padding(4.dp))
+            Text(
+                "FrigView is an independent app. It isn't made, sponsored or endorsed by Frigate, Inc., the Open Home Foundation (Home Assistant) or Nabu Casa.",
+                color = TextMuted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(4.dp),
+            )
         }
     }
 
-    if (showConfigDialog) ConfigExportImportDialog(onImportConfig, onToast) { showConfigDialog = false }
+    if (showConfigDialog) ConfigExportImportDialog(onBackup, onImportConfig, onToast) { showConfigDialog = false }
+    reading?.let { (title, text) -> DocumentDialog(title, text) { reading = null } }
 }
 
 @Composable
@@ -147,18 +163,36 @@ private fun AlertsCard(
     onSilenceCamera: (String, String, Int) -> Unit,
 ) {
     var silencing by remember { mutableStateOf<CameraInfo?>(null) }
-    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val context = LocalContext.current
+    var refused by remember { mutableStateOf(false) }
+    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        refused = !ok
+        if (ok) onUpdate { it.copy(enabled = true) }
+    }
     ShCard(spacing = 14) {
         ShCardTitle("Alerts")
         SettingSwitch("Watch for alerts", "Keeps checking Frigate in the background, and starts again after a restart.", prefs.enabled) { v ->
-            if (v && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-            onUpdate { it.copy(enabled = v) }
+            val mustAsk = v && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            if (mustAsk) {
+                askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                refused = false
+                onUpdate { it.copy(enabled = v) }
+            }
+        }
+        if (refused && !prefs.enabled) {
+            StatusLine(false to "Alerts are still off, because Android doesn't let FrigView show notifications.")
+            ShButton("Open Android's settings", { openNotificationSettings(context) }, Modifier.fillMaxWidth())
         }
         if (!prefs.enabled) return@ShCard
         ShDivider()
         SettingSwitch("People", null, prefs.peopleEnabled) { v -> onUpdate { it.copy(peopleEnabled = v) } }
         SettingSwitch("Vehicles", "Stays quiet for the ones you marked as known.", prefs.vehiclesEnabled) { v -> onUpdate { it.copy(vehiclesEnabled = v) } }
-        SettingSwitch("Outdoor cameras only", "Uses the outdoor cameras you list under each server.", prefs.outdoorOnly) { v -> onUpdate { it.copy(outdoorOnly = v) } }
+        SettingSwitch("Outdoor cameras only", "Uses the outdoor cameras you choose under each server.", prefs.outdoorOnly) { v -> onUpdate { it.copy(outdoorOnly = v) } }
+        if (prefs.outdoorOnly && cams.isNotEmpty() && cams.none { it.isOutdoor }) {
+            StatusLine(false to "No outdoor cameras are chosen for ${site.name}, so it sends no alerts.")
+        }
         SettingSwitch(
             "Only at night",
             "From ${prefs.nightStartHour}:00 to ${prefs.nightEndHour}:00, or whenever Night is on.",
@@ -167,7 +201,6 @@ private fun AlertsCard(
         ShDivider()
         SettingSwitch("Sound", null, prefs.gentleSound) { v -> onUpdate { it.copy(gentleSound = v) } }
         SettingSwitch("Vibrate", null, prefs.vibrate) { v -> onUpdate { it.copy(vibrate = v) } }
-        val context = LocalContext.current
         ShButton("Send the last alert again", { AlertMonitorService.sendLastAgain(context) }, Modifier.fillMaxWidth())
         if (cams.isNotEmpty()) {
             ShDivider()
@@ -219,83 +252,21 @@ fun SilenceCameraDialog(camera: String, untilSec: Long?, onDismiss: () -> Unit, 
     )
 }
 
-private fun granted(context: Context, permission: String) =
-    ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
-
-@Composable
-private fun TrustedWifiCard(
-    prefs: NotificationPrefs,
-    onUpdate: ((NotificationPrefs) -> NotificationPrefs) -> Unit,
-    onToast: (String) -> Unit,
-) {
-    val context = LocalContext.current
-    var checks by remember { mutableIntStateOf(0) }
-    val canRead = remember(checks) { granted(context, Manifest.permission.ACCESS_FINE_LOCATION) }
-    val always = remember(checks) {
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-    }
-    val current = remember(checks) { WifiSsidHelper.currentSsid(context) }
-    var ssid by remember { mutableStateOf("") }
-
-    // Android wants these asked one after the other, never together.
-    val askAlways = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        checks++
-        if (!ok) onToast("Choose Allow all the time, or alerts can't be muted while the app is closed")
-    }
-    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        checks++
-        if (result[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) askAlways.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-        } else onToast("Without precise location Android hides the Wi-Fi name")
-    }
-    fun ask() {
-        if (!canRead) askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-        else if (!always && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) askAlways.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-    }
-    fun add(name: String) = onUpdate { it.copy(trustedWifiSsids = (it.trustedWifiSsids + name).distinct()) }
-
-    ShCard(spacing = 14) {
-        SettingSwitch("Mute on trusted Wi-Fi", "No alerts while this phone is on a network you list here.", prefs.autoMuteOnTrustedWifi) { v ->
-            onUpdate { it.copy(autoMuteOnTrustedWifi = v) }
-            if (v) ask()
-        }
-        if (!prefs.autoMuteOnTrustedWifi) return@ShCard
-        if (!canRead || !always) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = WarnAmber, modifier = Modifier.size(20.dp))
-                Text(
-                    "Not working yet. Android only shows the Wi-Fi name to apps allowed to use location all the time. FrigView doesn't store or send it.",
-                    color = TextMuted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.weight(1f),
-                )
-            }
-            ShButton("Allow location", { ask() }, Modifier.fillMaxWidth(), ShVariant.Primary)
-        }
-        prefs.trustedWifiSsids.forEach { name ->
-            RemovableRow(name, null, "Remove $name") { onUpdate { it.copy(trustedWifiSsids = it.trustedWifiSsids - name) } }
-        }
-        if (current != null && current !in prefs.trustedWifiSsids) {
-            ShButton("Trust $current", { add(current) }, Modifier.fillMaxWidth(), icon = Icons.Outlined.Wifi)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            ShField(null, ssid, { ssid = it }, Modifier.weight(1f), placeholder = "Another network name")
-            ShButton("Add", { add(ssid.trim()); ssid = "" }, enabled = ssid.isNotBlank())
-        }
-    }
-}
-
 @Composable
 private fun KnownCard(
     settings: AppSettings,
     site: SiteConfig,
     cams: List<CameraInfo>,
-    onAddPlate: (String, String) -> Unit,
-    onRemovePlate: (String) -> Unit,
+    onAddPlate: (String, String, String?) -> Unit,
+    onRemovePlate: (AllowedPlate) -> Unit,
     onCaptureParked: (String, String, String) -> Unit,
     onImportPhoto: (Uri, String, String) -> Unit,
     onRemoveCar: (String) -> Unit,
 ) {
     var plate by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
+    var everywhere by remember { mutableStateOf(false) }
+    val several = settings.sites.size > 1
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             onImportPhoto(uri, name.trim(), plate)
@@ -308,8 +279,9 @@ private fun KnownCard(
     }
     ShCard(spacing = 14) {
         ShCardTitle("Known at ${site.name}", "They stay quiet unless you asked to be told.")
-        settings.allowedPlates.forEach { p ->
-            RemovableRow(p.label.ifBlank { p.plate }, p.plate + if (p.notifyOnMatch) ", still alerts" else "", "Remove ${p.plate}") { onRemovePlate(p.plate) }
+        settings.allowedPlates.filter { it.siteId == null || it.siteId == site.id }.forEach { p ->
+            val notes = (if (several && p.siteId == null) ", at every server" else "") + (if (p.notifyOnMatch) ", still alerts" else "")
+            RemovableRow(p.label.ifBlank { p.plate }, p.plate + notes, "Remove ${p.plate}") { onRemovePlate(p) }
         }
         siteCars.forEach { car ->
             val kind = when {
@@ -330,9 +302,10 @@ private fun KnownCard(
             ShField("Number plate", plate, { plate = it }, Modifier.weight(1f), placeholder = "ABC123")
             ShField("Name", name, { name = it }, Modifier.weight(1.2f), placeholder = "Dave's ute")
         }
+        if (several) SettingSwitch("At every server", "Off means only at ${site.name}. A photo always belongs to ${site.name}.", everywhere) { everywhere = it }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val ready = normalizePlate(plate).isNotEmpty()
-            ShButton("Add vehicle", { onAddPlate(plate, name); plate = ""; name = "" }, Modifier.weight(1f), ShVariant.Primary, enabled = ready)
+            ShButton("Add vehicle", { onAddPlate(plate, name, if (everywhere && several) null else site.id); plate = ""; name = "" }, Modifier.weight(1f), ShVariant.Primary, enabled = ready)
             ShButton("With photo", {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }, Modifier.weight(1f), icon = Icons.Outlined.PhotoLibrary, enabled = ready)
@@ -394,7 +367,7 @@ private fun Fold(title: String, summary: String, open: Boolean, onToggle: () -> 
 }
 
 @Composable
-private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteConfig) -> Unit, onRemove: () -> Unit) {
+private fun SiteEditorCard(site: SiteConfig, cams: List<CameraInfo>, canRemove: Boolean, onSave: (SiteConfig) -> Unit, onRemove: () -> Unit) {
     val scope = rememberCoroutineScope()
     var draft by remember(site) { mutableStateOf(site) }
     var outdoorCsv by remember(site) { mutableStateOf(site.outdoorCameras.joinToString(", ")) }
@@ -404,6 +377,7 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
     var status by remember(site.id) { mutableStateOf<Pair<Boolean, String>?>(null) }
     var haStatus by remember(site.id) { mutableStateOf<Pair<Boolean, String>?>(null) }
     var testing by remember(site.id) { mutableStateOf(false) }
+    var untrusted by remember(site.id) { mutableStateOf<Pair<ServerCert, () -> Unit>?>(null) }
     var confirmRemove by remember { mutableStateOf(false) }
     var passwordNames by remember(site.id) { mutableStateOf(site.cameraPasswords.keys.toList()) }
     LaunchedEffect(site, open) {
@@ -411,17 +385,22 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
     }
 
     val certPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
+        if (uri != null) scope.launch {
             SettingsRepository.importClientCert(uri, draft.id)
                 .onSuccess { draft = draft.copy(clientCertPath = it) }
                 .onFailure { status = false to "That certificate couldn't be opened: ${it.message}" }
         }
     }
-    val certCheck = remember(draft.clientCertPath, draft.clientCertPassword) {
-        if (draft.clientCertPath.isBlank()) null else NetworkClients.inspectClientCert(draft.clientCertPath, draft.clientCertPassword)
+    var certCheck by remember { mutableStateOf<Result<String>?>(null) }
+    LaunchedEffect(draft.clientCertPath, draft.clientCertPassword) {
+        certCheck = null
+        if (draft.clientCertPath.isBlank()) return@LaunchedEffect
+        delay(400)
+        certCheck = withContext(Dispatchers.IO) { NetworkClients.inspectClientCert(draft.clientCertPath, draft.clientCertPassword) }
     }
+    fun outdoorNames() = outdoorCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
     fun cleaned() = draft.copy(
-        outdoorCameras = outdoorCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+        outdoorCameras = outdoorNames(),
         customHeaders = draft.customHeaders.filter { it.key.isNotBlank() },
         haCustomHeaders = draft.haCustomHeaders.filter { it.key.isNotBlank() },
     )
@@ -430,8 +409,33 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
         draft = draft.copy(customHeaders = draft.customHeaders + names.filter { it.isEmpty() || it.lowercase() !in have }.map { CustomHeader(it, "") })
     }
 
+    /** Shows the certificate a test stumbled over. Accepting it runs the test again. */
+    suspend fun lookAtCertificate(problem: Throwable?, onProblem: (String) -> Unit, again: () -> Unit) {
+        val url = (problem as? CertificateNotTrusted)?.url ?: return
+        NetworkClients.serverCertificate(url)
+            .onSuccess { untrusted = it to again }
+            .onFailure { onProblem("The server's certificate couldn't be read: ${it.message}") }
+    }
+    fun test() {
+        scope.launch {
+            testing = true
+            val res = FrigateApi.testConnection(cleaned())
+            status = res.isSuccess to res.getOrElse { it.message ?: "No answer" }
+            lookAtCertificate(res.exceptionOrNull(), { status = false to it }, ::test)
+            testing = false
+        }
+    }
+    fun testHa() {
+        scope.launch {
+            haStatus = true to "Testing"
+            val res = HomeAssistantApi.testHaConnection(cleaned())
+            haStatus = res.isSuccess to res.getOrElse { it.message ?: "No answer" }
+            lookAtCertificate(res.exceptionOrNull(), { haStatus = false to it }, ::testHa)
+        }
+    }
+
     ShCard(spacing = 14) {
-        Fold(site.name.ifBlank { "Frigate server" }, site.baseUrl.ifBlank { site.externalUrl }.ifBlank { "Not connected yet" }.substringAfter("://").substringAfter('@'), open) { open = !open }
+        Fold(site.name.ifBlank { "Frigate server" }, site.baseUrl.ifBlank { site.externalUrl }.ifBlank { "Not connected yet" }.let(::withoutLogin).substringAfter("://"), open) { open = !open }
         if (!open) return@ShCard
 
         ShField("Name", draft.name, { draft = draft.copy(name = it) })
@@ -440,7 +444,21 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
             ShField("User", draft.username, { draft = draft.copy(username = it) }, Modifier.weight(1f), placeholder = "Optional")
             ShField("Password", draft.password, { draft = draft.copy(password = it) }, Modifier.weight(1f), placeholder = "Optional", secret = true)
         }
-        ShField("Outdoor cameras", outdoorCsv, { outdoorCsv = it }, placeholder = "Gate, Driveway")
+        if (cams.isEmpty()) {
+            ShField("Outdoor cameras", outdoorCsv, { outdoorCsv = it }, placeholder = "Gate, Driveway")
+        } else {
+            Text("Outdoor cameras", color = TextBright, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            val chosen = outdoorNames()
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(cams, key = { it.id }) { cam ->
+                    val on = cam.id in chosen
+                    UniFiFilterPill(cam.label, on) { outdoorCsv = (if (on) chosen - cam.id else chosen + cam.id).joinToString(", ") }
+                }
+            }
+            if (chosen.isEmpty() && cams.any { it.isOutdoor }) {
+                Text("None chosen, so the outdoor group in Frigate is used.", color = TextMuted, fontSize = 13.sp)
+            }
+        }
         ShField("Address for talking (RTSP)", draft.rtspBaseUrl, { draft = draft.copy(rtspBaseUrl = it) }, placeholder = "frigate.home or rtsp://192.168.1.50:8554")
         passwordNames.forEach { name ->
             ShField("Camera password $name", draft.cameraPasswords[name].orEmpty(), { draft = draft.copy(cameraPasswords = draft.cameraPasswords + (name to it)) }, placeholder = "Needed to talk", secret = true)
@@ -487,10 +505,18 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
 
         ShDivider()
         SettingSwitch(
-            "Accept self-signed certificates",
-            "Only for a Frigate you run yourself with its own https certificate. Leave off otherwise.",
-            draft.allowSelfSignedTls,
-        ) { draft = draft.copy(allowSelfSignedTls = it) }
+            "Allow unencrypted logins",
+            "Sends your passwords and tokens over plain http when a server in your own network has no https. Others on that network could read them. Never used for addresses outside it.",
+            draft.allowHttp,
+        ) { draft = draft.copy(allowHttp = it) }
+        if (!draft.allowHttp && draft.addresses().any { it.trim().startsWith("http://", ignoreCase = true) }) {
+            Text("An address that starts with http:// always sends its login unencrypted, inside your own network only.", color = TextMuted, fontSize = 13.sp, lineHeight = 18.sp)
+        }
+        draft.trustedCerts.forEach { (endpoint, fingerprint) ->
+            RemovableRow("Accepted certificate", "$endpoint, ${fingerprint.take(11)}…", "Stop accepting the certificate of $endpoint") {
+                draft = draft.copy(trustedCerts = draft.trustedCerts - endpoint)
+            }
+        }
 
         ShDivider()
         Fold("Home Assistant", if (draft.hasHaConfigured()) "Connected to this server" else "Doors, lights and sirens. Optional.", showHa) { showHa = !showHa }
@@ -500,13 +526,7 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
             ShField("Long-lived access token", draft.haToken, { draft = draft.copy(haToken = it) }, secret = true)
             HeaderEditor(draft.haCustomHeaders) { draft = draft.copy(haCustomHeaders = it) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ShButton("Test Home Assistant", {
-                    scope.launch {
-                        haStatus = true to "Testing"
-                        val res = HomeAssistantApi.testHaConnection(cleaned())
-                        haStatus = res.isSuccess to res.getOrElse { it.message ?: "No answer" }
-                    }
-                }, Modifier.weight(1f))
+                ShButton("Test Home Assistant", ::testHa, Modifier.weight(1f))
                 ShButton("Add header", { draft = draft.copy(haCustomHeaders = draft.haCustomHeaders + CustomHeader("", "")) }, variant = ShVariant.Ghost)
             }
             haStatus?.let { StatusLine(it) }
@@ -522,14 +542,7 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
         ShDivider()
         status?.let { StatusLine(it) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ShButton(if (testing) "Testing" else "Test", {
-                scope.launch {
-                    testing = true
-                    val res = FrigateApi.testConnection(cleaned())
-                    status = res.isSuccess to res.getOrElse { it.message ?: "No answer" }
-                    testing = false
-                }
-            }, Modifier.weight(1f), enabled = !testing)
+            ShButton(if (testing) "Testing" else "Test", ::test, Modifier.weight(1f), enabled = !testing)
             ShButton("Save", { onSave(cleaned()) }, Modifier.weight(1f), ShVariant.Primary)
         }
         if (canRemove) ShButton("Remove this server", { confirmRemove = true }, Modifier.fillMaxWidth(), ShVariant.Ghost)
@@ -545,6 +558,39 @@ private fun SiteEditorCard(site: SiteConfig, canRemove: Boolean, onSave: (SiteCo
             onConfirm = onRemove,
         )
     }
+    untrusted?.let { (cert, again) ->
+        CertificateDialog(cert, draft.trustedCerts[cert.endpoint], onDismiss = { untrusted = null }) {
+            untrusted = null
+            draft = draft.copy(trustedCerts = draft.trustedCerts + (cert.endpoint to cert.fingerprint))
+            again()
+        }
+    }
+}
+
+/** [before] is the certificate accepted earlier for the same address, if any. */
+@Composable
+private fun CertificateDialog(cert: ServerCert, before: String?, onDismiss: () -> Unit, onTrust: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelDark,
+        title = { Text("Is this your server?", color = TextBright, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (before != null && before != cert.fingerprint) {
+                    StatusLine(false to "This is not the certificate you accepted before. That is normal if you just renewed it. If you didn't, someone may be pretending to be your server.")
+                }
+                Text(
+                    "${cert.endpoint} showed a certificate this phone doesn't know. Accept it only if the fingerprint is the same as on your server.",
+                    color = TextMuted, fontSize = 14.sp, lineHeight = 20.sp,
+                )
+                Text(cert.fingerprint, color = TextBright, fontSize = 13.sp, lineHeight = 18.sp, fontFamily = FontFamily.Monospace)
+                Text("${cert.subject}\nValid until ${cert.expires}", color = TextMuted, fontSize = 13.sp, lineHeight = 18.sp)
+                Text("Press Save afterwards to keep it.", color = TextMuted, fontSize = 13.sp)
+            }
+        },
+        confirmButton = { ShButton("Accept", onTrust, variant = ShVariant.Primary) },
+        dismissButton = { ShButton("Cancel", onDismiss) },
+    )
 }
 
 @Composable

@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -46,6 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.HttpDataSource
@@ -127,6 +132,8 @@ fun SplitScrubOverlay(
     var timelineSegments by remember(site.id, target.camera) { mutableStateOf<List<RecordingSegment>>(emptyList()) }
     var windowEvents by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf<List<FrigateEvent>>(emptyList()) }
     var dayEvents by remember(site.id, target.camera) { mutableStateOf<List<FrigateEvent>>(emptyList()) }
+    // Why the lists for the day may be missing something. Null once they are complete.
+    var dayGap by remember(site.id, target.camera) { mutableStateOf<String?>("Loading") }
     var segmentsLoaded by remember(site.id, target.camera, windowStart, windowEnd) { mutableStateOf(false) }
 
     var currentEpochMs by remember(target) {
@@ -139,6 +146,8 @@ fun SplitScrubOverlay(
     val outside = currentEpochMs / 1000L !in windowStart..windowEnd
     // Parked where nothing was recorded. The player can only sit on a clip, so its position is ignored.
     var inGap by remember(target) { mutableStateOf(false) }
+    // Let go of the timeline here. If nothing was recorded, the nearest clip is what they are after.
+    var letGoAtMs by remember(target) { mutableStateOf<Long?>(null) }
     var lastLiveSeekWallMs by remember { mutableLongStateOf(0L) }
     var ignorePlayerPosUntilWallMs by remember { mutableLongStateOf(0L) }
     var vodBuffering by remember { mutableStateOf(true) }
@@ -153,11 +162,13 @@ fun SplitScrubOverlay(
     var exportEndMs by remember(target.camera) { mutableStateOf<Long?>(null) }
     var exportIncludeAudio by remember { mutableStateOf(true) }
 
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(target) {
         val from = target.centerEpochSec
+        if (System.currentTimeMillis() / 1000L - from >= 90L) return@LaunchedEffect
         // Up to and including what set the alert off, which starts a few seconds in.
         val until = from + 8L
-        while (System.currentTimeMillis() / 1000L - from < 90L) {
+        while (true) {
             if (kotlin.math.abs(currentEpochMs / 1000L - from) > 15L) break
             val saved = FrigateApi.fetchSegments(site, target.camera, from - 10L, until + 10L).any { it.endMs >= until * 1000L }
             if (saved && !beingSaved) break
@@ -168,8 +179,9 @@ fun SplitScrubOverlay(
                 windowEnd = System.currentTimeMillis() / 1000L
                 break
             }
+            if (System.currentTimeMillis() / 1000L - from >= 90L) break
             beingSaved = true
-            delay(2000)
+            lifecycle.delayInFront(2000)
         }
         beingSaved = false
     }
@@ -181,7 +193,7 @@ fun SplitScrubOverlay(
         var found = FrigateApi.fetchSegmentsOrNull(site, target.camera, windowStart, windowEnd)
         while (found == null) {
             loadFailed = true
-            delay(2000)
+            lifecycle.delayInFront(2000)
             found = FrigateApi.fetchSegmentsOrNull(site, target.camera, windowStart, windowEnd)
         }
         loadFailed = false
@@ -204,13 +216,11 @@ fun SplitScrubOverlay(
         val anchorSec = (currentEpochMs / 1000L).coerceAtMost(nowSec)
         val afterSec = (anchorSec - 108_000L).coerceAtLeast(0L) // 30h behind anchor
         val beforeSec = minOf(nowSec, anchorSec + 43_200L)       // up to 12h ahead of anchor (clamped to now)
-        dayEvents = FrigateApi.searchEvents(
-            site = site,
-            cameras = listOf(target.camera),
-            afterSec = afterSec,
-            beforeSec = beforeSec,
-            limit = 260,
-        ).sortedByDescending { it.startTime }
+        val day = searchBack("", beforeSec, enough = Int.MAX_VALUE) { before, limit ->
+            FrigateApi.searchEventsOrNull(site, listOf(target.camera), afterSec = afterSec, beforeSec = before, limit = limit)
+        }
+        dayEvents = day?.found.orEmpty().sortedByDescending { it.startTime }
+        dayGap = if (day == null) "Can't reach ${site.name}" else day.lookedBackTo?.let { "Nothing found since ${formatDayClock(it)}" }
         // Load full-day recording segments for the wide timeline spine without inflating the 2h HLS VOD playlist.
         val wideSegs = FrigateApi.fetchSegmentsOrNull(site, target.camera, afterSec, beforeSec)
         if (wideSegs != null) timelineSegments = wideSegs
@@ -229,7 +239,7 @@ fun SplitScrubOverlay(
     // Never recreate ExoPlayer when muting/unmuting: toggle trackSelector + volume live in <1ms!
     val vodHandle = remember(site.id, target.camera, windowStart, windowEnd) {
         LivePlayers.recordingOpened()
-        buildVodPlayerHandle(context, site, target.camera, windowStart, windowEnd, initialVodSeekMs, muteAudio = vodMuted)
+        buildVodPlayerHandle(context, site, target.camera, windowStart, windowEnd, initialVodSeekMs, muteAudio = vodMuted, playing = isPlaying, speed = speed)
     }
     val vodPlayer = vodHandle.player
     LaunchedEffect(vodHandle, vodMuted) {
@@ -300,22 +310,72 @@ fun SplitScrubOverlay(
     }
     val extraSyncPlayers = remember(site.id, syncCameras, windowStart, windowEnd) {
         syncCameras.map { camId ->
-            camId to buildVodPlayer(context, site, camId, windowStart, windowEnd, initialVodSeekMs, muteAudio = true)
+            camId to buildVodPlayer(context, site, camId, windowStart, windowEnd, initialVodSeekMs, muteAudio = true, playing = isPlaying && !inGap, speed = speed)
         }
     }
     // Each camera has its own gaps, so each needs its own recordings to land on the same moment.
     var syncSegments by remember(site.id, syncCameras, windowStart, windowEnd) { mutableStateOf<Map<String, List<RecordingSegment>>>(emptyMap()) }
     LaunchedEffect(extraSyncPlayers) {
-        for ((camId, player) in extraSyncPlayers) {
-            val segs = FrigateApi.fetchSegments(site, camId, windowStart, windowEnd)
+        for ((camId, player) in extraSyncPlayers) launch {
+            var segs = FrigateApi.fetchSegmentsOrNull(site, camId, windowStart, windowEnd)
+            while (segs == null) {
+                lifecycle.delayInFront(2000)
+                segs = FrigateApi.fetchSegmentsOrNull(site, camId, windowStart, windowEnd)
+            }
             syncSegments = syncSegments + (camId to segs)
             player.seekTo(epochMsToVodMs(currentEpochMs, windowStart, segs, player.duration))
         }
     }
     DisposableEffect(extraSyncPlayers) { onDispose { extraSyncPlayers.forEach { it.second.release() } } }
 
+    // A player skips over its own gaps, so without this the cameras end up showing different moments.
+    LaunchedEffect(extraSyncPlayers, vodPlayer, target) {
+        while (extraSyncPlayers.isNotEmpty()) {
+            delay(if (inGap) 500 else 2000)
+            if (dragging || beingSaved || outside) continue
+            // While the chosen camera has nothing to show, it has no position to follow. The others wait at the same moment.
+            if (!inGap && vodPlayer.playbackState != Player.STATE_READY) continue
+            for ((camId, player) in extraSyncPlayers) {
+                val segs = syncSegments[camId]
+                if (segs == null) {
+                    if (inGap) player.pause()
+                    continue
+                }
+                if (inRecordingGap(currentEpochMs, segs, System.currentTimeMillis())) {
+                    player.pause()
+                    continue
+                }
+                if (player.playbackState != Player.STATE_READY && player.playbackState != Player.STATE_ENDED) continue
+                val at = vodMsToEpochMs(player.currentPosition.coerceAtLeast(0L), windowStart, segs, player.duration)
+                if (outOfStep(currentEpochMs, at, speed)) {
+                    player.setSeekParameters(SeekParameters.EXACT)
+                    player.seekTo(epochMsToVodMs(currentEpochMs, windowStart, segs, player.duration))
+                }
+                player.playWhenReady = isPlaying && !inGap
+            }
+        }
+    }
+
+    // Recordings can't be seen from the background or behind floating live video. Stopping lets go of
+    // the decoders and keeps the place, the speed and whether it was playing.
+    val recordings by rememberUpdatedState(listOf(vodPlayer) + extraSyncPlayers.map { it.second })
+    val floating by rememberUpdatedState(isInPipMode)
+    fun wakeRecordings() = recordings.filter { it.playbackState == Player.STATE_IDLE }.forEach { it.prepare() }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) recordings.forEach { it.stop() }
+            if (event == Lifecycle.Event.ON_START && !floating) wakeRecordings()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode) recordings.forEach { it.stop() }
+        else if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) wakeRecordings()
+    }
+
     var talking by remember(target.camera) { mutableStateOf(false) }
-    val talkSession = remember(site.id, target.camera) { TwoWayTalkSession() }
+    val talkSession = rememberTalkSession(site.id, target.camera) { talking = false }
     val activeCamInfo = cameras.firstOrNull { it.id == target.camera }
         ?: CameraInfo(target.camera, friendlyCameraName(target.camera), "${target.camera}_sub", "${target.camera}_main", true)
 
@@ -327,7 +387,6 @@ fun SplitScrubOverlay(
             talkSession.start(scope, site, activeCamInfo, onToast) { talking = false }
         } else onToast("Allow the microphone to talk through a camera")
     }
-    DisposableEffect(talkSession) { onDispose { talkSession.stop() } }
 
     LaunchedEffect(vodPlayer, segments) {
         while (true) {
@@ -341,10 +400,16 @@ fun SplitScrubOverlay(
         }
     }
 
+    fun moveOthersTo(epochMs: Long, isDrag: Boolean) = extraSyncPlayers.forEach { (camId, player) ->
+        player.setSeekParameters(if (isDrag) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
+        player.seekTo(epochMsToVodMs(epochMs, windowStart, syncSegments[camId].orEmpty(), player.duration))
+    }
+
     fun jumpToEpochMs(epochMs: Long, isDrag: Boolean) {
         val nowMs = System.currentTimeMillis()
         val clampedEpochMs = epochMs.coerceAtMost(nowMs - 3000L).coerceAtLeast(0L)
         beingSaved = false
+        letGoAtMs = null
         currentEpochMs = clampedEpochMs
         ignorePlayerPosUntilWallMs = nowMs + if (isDrag) 600L else 1000L
         val epochSec = clampedEpochMs / 1000L
@@ -365,6 +430,10 @@ fun SplitScrubOverlay(
         inGap = segmentsLoaded && inRecordingGap(clampedEpochMs, segments, nowMs)
         if (inGap) {
             (listOf(vodPlayer) + extraSyncPlayers.map { it.second }).forEach { it.pause() }
+            if (!isDrag || nowMs - lastLiveSeekWallMs >= 120L) {
+                lastLiveSeekWallMs = nowMs
+                moveOthersTo(clampedEpochMs, isDrag)
+            }
             return
         }
         if (wasInGap && isPlaying) (listOf(vodPlayer) + extraSyncPlayers.map { it.second }).forEach { it.play() }
@@ -376,9 +445,25 @@ fun SplitScrubOverlay(
         val vodMs = epochMsToVodMs(clampedEpochMs, windowStart, segments, vodPlayer.duration)
         vodPlayer.setSeekParameters(if (isDrag) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
         vodPlayer.seekTo(vodMs)
-        extraSyncPlayers.forEach {
-            it.second.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-            it.second.seekTo(epochMsToVodMs(clampedEpochMs, windowStart, syncSegments[it.first].orEmpty(), it.second.duration))
+        moveOthersTo(clampedEpochMs, isDrag)
+    }
+
+    // Waits for the list of recordings, which has to be fetched first after going further back.
+    LaunchedEffect(letGoAtMs, segmentsLoaded) {
+        val from = letGoAtMs ?: return@LaunchedEffect
+        if (!segmentsLoaded) return@LaunchedEffect
+        letGoAtMs = null
+        // Side by side, the other cameras may well have something at this very moment.
+        if (multiCamSync) return@LaunchedEffect
+        // Frigate may not have written the last two minutes down yet.
+        if (System.currentTimeMillis() - from <= 120_000L) return@LaunchedEffect
+        val reach = maxOf(scrubZoomLevel(zoomIndex).spanMs, 3_600_000L)
+        val clip = listOfNotNull(nearestClip(from, segments, reach), nearestClip(from, timelineSegments, reach))
+            .minByOrNull { kotlin.math.abs(it - from) } ?: return@LaunchedEffect
+        if (clip == from) return@LaunchedEffect
+        jumpToEpochMs(clip, false)
+        if (kotlin.math.abs(clip - from) >= 60_000L) {
+            onToast("Nothing recorded at ${formatPreciseTime(from, false)}. Went to the nearest clip.")
         }
     }
 
@@ -461,9 +546,13 @@ fun SplitScrubOverlay(
                                         update = { if (it.player !== player) it.player = player },
                                         modifier = Modifier.fillMaxSize(),
                                     )
+                                    val segs = if (camId == target.camera) segments.takeIf { segmentsLoaded } else syncSegments[camId]
+                                    val none = segs != null && (segs.isEmpty() || inRecordingGap(currentEpochMs, segs, System.currentTimeMillis()))
+                                    // Covers the last picture, which belongs to another time.
+                                    if (none) Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                                        Text("No recording", color = TextMuted, fontSize = 13.sp)
+                                    }
                                     PictureTag(friendlyCameraName(camId), Modifier.align(Alignment.TopStart).padding(6.dp))
-                                    val none = if (camId == target.camera) segmentsLoaded && segments.isEmpty() else syncSegments[camId]?.isEmpty() == true
-                                    if (none) Text("No recording", color = TextMuted, fontSize = 13.sp, modifier = Modifier.align(Alignment.Center))
                                 }
                             }
                         }
@@ -616,6 +705,7 @@ fun SplitScrubOverlay(
                     onScrubToMs = { epochMs, isDrag ->
                         dragging = isDrag
                         jumpToEpochMs(epochMs, isDrag)
+                        if (!isDrag) letGoAtMs = currentEpochMs
                     },
                     onSelectEvent = { ev -> selectAndJumpToEvent(ev) },
                     onPinchZoom = { factor ->
@@ -648,7 +738,7 @@ fun SplitScrubOverlay(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(40.dp)
                                 .clickable(enabled = canZoomOut) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     zoomIndex = (zoomIndex - 1).coerceAtLeast(0)
@@ -676,7 +766,7 @@ fun SplitScrubOverlay(
                         )
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(40.dp)
                                 .clickable(enabled = canZoomIn) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     zoomIndex = (zoomIndex + 1).coerceAtMost(SCRUB_ZOOM_LEVELS.lastIndex)
@@ -712,7 +802,7 @@ fun SplitScrubOverlay(
                 }
                 if (filteredClips.isEmpty()) {
                     Box(Modifier.fillMaxSize().background(BgDark), contentAlignment = Alignment.Center) {
-                        Text("Nothing here in the last two days", color = TextMuted, fontSize = 14.sp)
+                        Text(dayGap ?: "Nothing here around this day", color = TextMuted, fontSize = 14.sp)
                     }
                 } else {
                     // Verkada 2-Column Visual Clip Thumbnail Grid (Images 4 & 7)
@@ -753,7 +843,7 @@ fun SplitScrubOverlay(
                 Column(Modifier.fillMaxSize().background(BgDark)) {
                     if (plates.isEmpty()) {
                         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                            Text("No plates read in the last two days", color = TextMuted, fontSize = 14.sp)
+                            Text(dayGap ?: "No plates read around this day", color = TextMuted, fontSize = 14.sp)
                         }
                     } else {
                         LazyColumn(
@@ -857,7 +947,7 @@ fun SplitScrubOverlay(
                 color = if (exportStartMs != null) LiveGreen.copy(alpha = 0.18f) else CardDark,
                 shape = RoundedCornerShape(8.dp),
                 border = BorderStroke(1.dp, if (exportStartMs != null) LiveGreen else UniFiHairline),
-                modifier = Modifier.weight(1f).height(36.dp),
+                modifier = Modifier.weight(1f).height(40.dp),
             ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
                     Text(
@@ -879,7 +969,7 @@ fun SplitScrubOverlay(
                 color = if (exportEndMs != null) WarnAmber.copy(alpha = 0.18f) else CardDark,
                 shape = RoundedCornerShape(8.dp),
                 border = BorderStroke(1.dp, if (exportEndMs != null) WarnAmber else UniFiHairline),
-                modifier = Modifier.weight(1f).height(36.dp),
+                modifier = Modifier.weight(1f).height(40.dp),
             ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
                     Text(
@@ -897,13 +987,12 @@ fun SplitScrubOverlay(
                     val (s, e) = clipRange()
                     scope.launch {
                         onToast("Saving ${e - s}s clip")
-                        val r = MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)
-                        onToast(if (r.isSuccess) "Saved to Movies/FrigView" else "Couldn't get that clip from Frigate")
+                        MediaSaver.saveClipToGallery(context, site, target.camera, s, e, exportIncludeAudio)?.let(onToast)
                     }
                 },
                 color = AccentCyan,
                 shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.height(36.dp),
+                modifier = Modifier.height(40.dp),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp),
@@ -924,7 +1013,7 @@ fun SplitScrubOverlay(
                 val (s, e) = clipRange()
                 scope.launch {
                     onToast("Getting the clip ready")
-                    if (MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio).isFailure) onToast("Couldn't get that clip from Frigate")
+                    MediaSaver.shareClip(context, site, target.camera, s, e, exportIncludeAudio)?.let(onToast)
                 }
             })
             if (hasSelection) {
@@ -1064,7 +1153,7 @@ fun SplitScrubOverlay(
     if (isLandscape) {
         if (videoFocus == ScrubVideoFocus.LIVE && !multiCamSync) {
             Column(
-                modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
+                modifier = Modifier.fillMaxSize().background(BgDark).windowInsetsPadding(screenEdges()).imePadding()
             ) {
                 Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black), content = videoPane)
                 liveMaxDeck()
@@ -1072,7 +1161,7 @@ fun SplitScrubOverlay(
         } else {
             val recMax = videoFocus == ScrubVideoFocus.RECORDED && !multiCamSync
             Row(
-                modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
+                modifier = Modifier.fillMaxSize().background(BgDark).windowInsetsPadding(screenEdges()).imePadding()
             ) {
                 Box(Modifier.weight(if (recMax) 2.4f else 1.1f).fillMaxHeight().background(Color.Black), content = videoPane)
                 Column(
@@ -1090,7 +1179,7 @@ fun SplitScrubOverlay(
         }
     } else {
         Column(
-            modifier = Modifier.fillMaxSize().background(BgDark).statusBarsPadding().navigationBarsPadding()
+            modifier = Modifier.fillMaxSize().background(BgDark).windowInsetsPadding(screenEdges()).imePadding()
         ) {
             when {
                 videoFocus == ScrubVideoFocus.LIVE && !multiCamSync -> {
@@ -1144,11 +1233,9 @@ fun SplitScrubOverlay(
             onDismiss = { showDateTimePicker = false },
             onJump = { pickedEpochSec ->
                 showDateTimePicker = false
-                val (ns, ne) = computeWindowForEpoch(pickedEpochSec, windowDurationSec)
-                windowStart = ns
-                windowEnd = ne
-                currentEpochMs = pickedEpochSec * 1000L
-                            },
+                jumpToEpochMs(pickedEpochSec * 1000L, false)
+                letGoAtMs = currentEpochMs
+            },
         )
     }
 }
@@ -1164,8 +1251,10 @@ private fun DateTimeJumpDialog(
         Calendar.getInstance().apply { timeInMillis = initialEpochSec * 1000L }
     }
     var selectedDaysAgo by remember {
-        val diffDays = ((nowCal.timeInMillis - initCal.timeInMillis) / 86_400_000L).toInt().coerceIn(0, 6)
-        mutableIntStateOf(diffDays)
+        // Counted in dates: an hour before midnight is yesterday at one in the morning.
+        val zone = java.time.ZoneId.systemDefault()
+        fun day(cal: Calendar) = java.time.Instant.ofEpochMilli(cal.timeInMillis).atZone(zone).toLocalDate().toEpochDay()
+        mutableIntStateOf((day(nowCal) - day(initCal)).toInt().coerceIn(0, 6))
     }
     var selectedHour by remember { mutableIntStateOf(initCal.get(Calendar.HOUR_OF_DAY)) }
     var selectedMinute by remember { mutableIntStateOf(initCal.get(Calendar.MINUTE)) }
@@ -1188,7 +1277,7 @@ private fun DateTimeJumpDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items((0..6).toList()) { d ->
                         val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -d) }
@@ -1199,12 +1288,12 @@ private fun DateTimeJumpDialog(
                         }
                         val sel = selectedDaysAgo == d
                         Surface(
+                            onClick = { selectedDaysAgo = d },
                             color = if (sel) AccentCyan else CardDark,
                             shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(1.dp, if (sel) AccentCyan else UniFiHairline),
-                            modifier = Modifier.clickable { selectedDaysAgo = d },
                         ) {
-                            Text(lbl, color = if (sel) PrimaryFg else TextBright, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                            Text(lbl, color = if (sel) PrimaryFg else TextBright, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
                         }
                     }
                 }
@@ -1227,14 +1316,14 @@ private fun DateTimeJumpDialog(
                                     border = BorderStroke(1.dp, if (sel) AccentCyan else UniFiHairline),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(30.dp)
+                                        .height(40.dp)
                                         .clickable(enabled = !isFuture) { selectedHour = h },
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
                                             text = String.format(Locale.US, "%02d", h),
                                             color = if (sel) PrimaryFg else if (isFuture) Color(0x44A1A1AA) else TextBright,
-                                            fontSize = 11.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                                         )
                                     }
@@ -1249,11 +1338,11 @@ private fun DateTimeJumpDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         listOf(0, 15, 30, 45).forEach { m ->
                             Surface(
+                                onClick = { selectedMinute = m },
                                 color = if (selectedMinute == m) AccentCyan else CardDark,
                                 shape = RoundedCornerShape(6.dp),
                                 border = BorderStroke(1.dp, if (selectedMinute == m) AccentCyan else UniFiHairline),
-                                modifier = Modifier.clickable { selectedMinute = m },
-                            ) { Text(":${String.format(Locale.US, "%02d", m)}", color = if (selectedMinute == m) PrimaryFg else TextBright, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) }
+                            ) { Text(":${String.format(Locale.US, "%02d", m)}", color = if (selectedMinute == m) PrimaryFg else TextBright, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 9.dp)) }
                         }
                     }
                 }
@@ -1293,7 +1382,7 @@ private fun UniFiCtrlBtn(text: String, modifier: Modifier = Modifier, onClick: (
         onClick = onClick,
         color = CardDark,
         shape = RoundedCornerShape(8.dp),
-        modifier = modifier.height(38.dp),
+        modifier = modifier.height(40.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(text, color = TextBright, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)

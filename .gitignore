@@ -1,4 +1,5 @@
 .gradle/
+.kotlin/
 build/
 app/build/
 local.properties
@@ -6,5 +7,8 @@ local.properties
 .idea/
 *.jks
 *.keystore
+*.p12
+signing.properties
 *.apk
+*.aab
 .DS_Store

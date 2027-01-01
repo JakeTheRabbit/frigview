@@ -69,15 +69,13 @@ class HostnameResolutionTest {
             expandFrigateCandidates("frigate.home:8971"),
         )
 
-        // External bare hostname & subpath
+        // External bare hostname & subpath: never over plain http
         assertEquals(
             listOf(
                 "https://frigate.example.com/frigate",
-                "http://frigate.example.com/frigate",
                 "https://frigate.example.com:8971/frigate",
-                "http://frigate.example.com:5000/frigate",
             ),
-            expandFrigateCandidates("frigate.example.com/frigate", isExternal = true),
+            expandFrigateCandidates("frigate.example.com/frigate"),
         )
     }
 
@@ -86,21 +84,21 @@ class HostnameResolutionTest {
         // Explicit URL skips guessing
         assertEquals(listOf("http://192.168.1.50:8123"), expandHomeAssistantCandidates("http://192.168.1.50:8123/"))
 
-        // Bare LAN hostname tries :8123 first
+        // Bare LAN hostname tries :8123 first, and http only after https
         assertEquals(
             listOf(
-                "http://homeassistant.local:8123",
-                "https://homeassistant.local",
                 "https://homeassistant.local:8123",
+                "https://homeassistant.local",
+                "http://homeassistant.local:8123",
                 "http://homeassistant.local",
             ),
             expandHomeAssistantCandidates("homeassistant.local"),
         )
 
-        // Bare Nabu Casa cloud hostname tries https:// first
+        // Bare Nabu Casa cloud hostname is only ever https://
         assertEquals(
-            "https://abc123.ui.nabu.casa",
-            expandHomeAssistantCandidates("abc123.ui.nabu.casa").first(),
+            listOf("https://abc123.ui.nabu.casa", "https://abc123.ui.nabu.casa:8123"),
+            expandHomeAssistantCandidates("abc123.ui.nabu.casa"),
         )
     }
 
@@ -156,6 +154,7 @@ class HostnameResolutionTest {
             haUrl = bareHostPort,
             haToken = "test-token",
             lockEntity = "lock.front_door",
+            allowHttp = true,
         )
 
         val resolved = HomeAssistantApi.resolveActiveHaBase(site, force = true)

@@ -1,5 +1,6 @@
 package io.frigview.app
 
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -13,6 +14,7 @@ import java.util.Date
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class AlertActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -26,25 +28,22 @@ class AlertActionReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 SettingsRepository.init(context)
+                if (!SettingsRepository.unlock()) {
+                    tell(context, "FrigView can't unlock its settings, so nothing was done. Open FrigView.")
+                    return@launch
+                }
                 val site = SettingsRepository.siteConfig(siteId)
                 when (action) {
-                    ACTION_FLOODLIGHTS_ON -> {
-                        if (site.hasHaConfigured() && site.floodlightsEntity.isNotBlank()) {
-                            HomeAssistantApi.setToggleEntity(site, site.floodlightsEntity, true)
-                        }
-                    }
-                    ACTION_ALARMS_ON -> {
-                        if (site.hasHaConfigured() && site.alarmsEntity.isNotBlank()) {
-                            HomeAssistantApi.setToggleEntity(site, site.alarmsEntity, true)
-                        }
-                    }
-                    ACTION_SILENCE_ASK -> askHowLong(context, siteId, camera, alertId.orEmpty())
-                    ACTION_SILENCE -> silence(context, siteId, camera, alertId.orEmpty(), intent.getIntExtra(EXTRA_MINUTES, 0))
+                    ACTION_FLOODLIGHTS_ON -> turnOn(context, site, site.floodlightsEntity, "The lights")
+                    ACTION_ALARMS_ON -> turnOn(context, site, site.alarmsEntity, "The alarm")
+                    ACTION_SILENCE_ASK -> if (mayChange(context)) askHowLong(context, siteId, camera, alertId.orEmpty())
+                    ACTION_SILENCE -> if (mayChange(context)) silence(context, siteId, camera, alertId.orEmpty(), intent.getIntExtra(EXTRA_MINUTES, 0))
                     ACTION_DISMISS -> {
                         if (!alertId.isNullOrBlank()) {
                             SettingsRepository.update { s ->
                                 s.copy(pendingAlerts = s.pendingAlerts.filterNot { it.id == alertId })
                             }
+                            SettingsRepository.tidyAlertPictures()
                         }
                         if (notifId != 0) {
                             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -59,6 +58,35 @@ class AlertActionReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun phoneLocked(context: Context) = (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked
+
+    /** With app lock on, someone holding the locked phone can't stop its alerts. Android 12 and later ask for the unlock themselves. */
+    private fun mayChange(context: Context): Boolean {
+        val ok = !SettingsRepository.settings.value.biometricLockEnabled || !phoneLocked(context)
+        if (!ok) tell(context, "Unlock your phone first, then try again")
+        return ok
+    }
+
+    private suspend fun turnOn(context: Context, site: SiteConfig, entity: String, what: String) {
+        if (!site.hasHaConfigured() || entity.isBlank()) {
+            tell(context, "Nothing was switched on: that is no longer set up in FrigView")
+            return
+        }
+        // From an alert that was already there when app lock was switched on.
+        if (SettingsRepository.settings.value.biometricLockEnabled) {
+            tell(context, "Nothing was switched on: app lock is on, so open FrigView to do that")
+            return
+        }
+        // Android 12 and later ask for the unlock themselves, before this is called.
+        if (phoneLocked(context)) {
+            tell(context, "Unlock your phone first, then try again")
+            return
+        }
+        // Android stops a receiver after about ten seconds. Say so in time rather than say nothing.
+        val result = withTimeoutOrNull(8_000) { HomeAssistantApi.setToggleEntity(site, entity, true) } ?: Result.failure(OutcomeUnknown())
+        result.onFailure { tell(context, "$what may not have come on. ${it.message.orEmpty()}") }
+    }
+
     /** Turns the alert's own buttons into the choices, so the app needn't open. */
     private fun askHowLong(context: Context, siteId: String, camera: String, alertId: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -69,7 +97,11 @@ class AlertActionReceiver : BroadcastReceiver() {
             .setContentTitle("Silence ${friendlyCameraName(camera)} for how long?")
             .addExtras(Bundle().apply { putBoolean(EXTRA_ANSWERING, true) })
         SILENCE_CHOICES.forEach { (minutes, label) ->
-            builder.addAction(0, label, intent(context, ACTION_SILENCE, siteId, camera, alertId, minutes))
+            builder.addAction(
+                NotificationCompat.Action.Builder(0, label, intent(context, ACTION_SILENCE, siteId, camera, alertId, minutes))
+                    .setAuthenticationRequired(SettingsRepository.settings.value.biometricLockEnabled)
+                    .build()
+            )
         }
         nm.notify(alertId.hashCode(), builder.build())
     }
@@ -108,6 +140,21 @@ class AlertActionReceiver : BroadcastReceiver() {
         const val EXTRA_ALERT_ID = "alert_id"
         const val EXTRA_NOTIF_ID = "notif_id"
         const val EXTRA_SITE_ID = "site_id"
+
+        fun tell(context: Context, text: String) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(
+                text.hashCode(),
+                NotificationCompat.Builder(context, AlertMonitorService.CHANNEL_ALERTS_GENTLE)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentTitle("FrigView")
+                    .setContentText(text)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                    .setContentIntent(PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        }
 
         fun intent(context: Context, action: String, siteId: String, camera: String, alertId: String, minutes: Int = 0, tag: String = "act"): PendingIntent =
             PendingIntent.getBroadcast(

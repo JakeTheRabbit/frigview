@@ -6,8 +6,13 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.os.SystemClock
+import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import coil.Coil
+import coil.annotation.ExperimentalCoilApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -19,9 +24,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class ScrubTarget(
     val siteId: String,
@@ -35,6 +44,9 @@ data class FullScreenTarget(
     val talk: Boolean = false,
 )
 
+/** Stays until the user has dismissed it, unlike a toast. */
+data class NoticeMessage(val text: String, val bad: Boolean)
+
 data class ToastMessage(
     val text: String,
     val actionLabel: String? = null,
@@ -43,6 +55,22 @@ data class ToastMessage(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<AppSettings> = SettingsRepository.settings
+
+    /** Settings that couldn't be read or saved. */
+    val settingsProblem: StateFlow<String?> = SettingsRepository.problem
+
+    val settingsLocked: StateFlow<Boolean> = SettingsRepository.locked
+
+    private val _notice = MutableStateFlow<NoticeMessage?>(null)
+    val notice: StateFlow<NoticeMessage?> = _notice.asStateFlow()
+
+    private val _backupToSave = MutableStateFlow<String?>(null)
+
+    /** The file name for a backup that is ready, until the user has been asked where to put it. */
+    val backupToSave: StateFlow<String?> = _backupToSave.asStateFlow()
+
+    /** Encrypted already. Kept here, as the app lock may take the screen away while a place is chosen. */
+    private var backup: String? = null
 
     private val _cameras = MutableStateFlow<Map<String, List<CameraInfo>>>(emptyMap())
     val cameras: StateFlow<Map<String, List<CameraInfo>>> = _cameras.asStateFlow()
@@ -81,11 +109,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _inForeground = MutableStateFlow(true)
     private val _activeTab = MutableStateFlow(0)
     private val activitySockets = mutableMapOf<String, WebSocket>()
-    private val socketBackoffs = mutableMapOf<String, AdaptiveBackoff>()
+    private val socketRetries = mutableMapOf<String, Retry>()
     private val eventDebounceJobs = mutableMapOf<String, Job>()
     private var lastDismissedAlert: PendingAlert? = null
     private var connectJob: Job? = null
     private var toastJob: Job? = null
+    private var tidyJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
@@ -132,8 +161,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             connectJob?.cancel()
             activitySockets.values.forEach { it.close(1000, "background") }
             activitySockets.clear()
-            SettingsRepository.flushPendingSaves(500L)
         }
+    }
+
+    /** Settings that couldn't be read when the app started. */
+    fun unlockSettings() {
+        if (settingsLocked.value) viewModelScope.launch { settingsOpened(withContext(Dispatchers.IO) { SettingsRepository.unlock() }) }
+    }
+
+    fun startAgain() {
+        viewModelScope.launch { settingsOpened(withContext(Dispatchers.IO) { SettingsRepository.startAgain() }) }
+    }
+
+    private fun settingsOpened(ok: Boolean) {
+        if (!ok) return
+        if (settings.value.notifPrefs.enabled) AlertMonitorService.syncRunning(getApplication(), true)
+        refreshAllSites()
+        connectActivitySockets()
     }
 
     fun setActiveTab(tab: Int) {
@@ -178,6 +222,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!site.hasAnyUrl() || !_inForeground.value) return
         FrigateApi.resolveActiveBase(site)
         FrigateApi.ensureLogin(site)
+        // A lot can change while waiting for an answer.
+        if (!_inForeground.value || site.id in activitySockets || settings.value.siteById(site.id) == null) return
+        val retry = socketRetries.getOrPut(site.id) { Retry(5_000L, 60_000L, SystemClock::elapsedRealtime) }
         var mine: WebSocket? = null
         mine = FrigateApi.openLiveSocket(
             site = site,
@@ -197,17 +244,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (mine == null || activitySockets[site.id] !== mine || !_inForeground.value) return@launch
                     activitySockets.remove(site.id)
                     _activeMotion.update { it - site.id }
-                    val waitMs = socketBackoffs.getOrPut(site.id) { AdaptiveBackoff(5_000L, 60_000L) }.nextDelayMs()
-                    delay(waitMs)
+                    delay(retry.failed())
                     val current = settings.value.siteById(site.id)
                     if (current != null && _inForeground.value && site.id !in activitySockets) connectSocket(current)
                 }
             },
+            onOpened = retry::worked,
         )
-        if (mine != null) {
-            activitySockets[site.id] = mine
-            socketBackoffs[site.id]?.reset()
-        }
+        if (mine != null) activitySockets[site.id] = mine
     }
 
     private fun setFeature(siteId: String, camera: String, feature: String, on: Boolean) {
@@ -238,6 +282,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearToast() {
         toastJob?.cancel()
         _toast.value = null
+    }
+
+    fun dismissNotice() {
+        _notice.value = null
     }
 
     fun toggleEcoMode() {
@@ -273,24 +321,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         activitySockets.remove(siteId)?.close(1000, "removed")
-        SettingsRepository.update { s ->
-            val remaining = s.sites.filterNot { it.id == siteId }
-            val nextActive = if (s.activeSiteId == siteId) remaining.first().id else s.activeSiteId
-            s.copy(sites = remaining, activeSiteId = nextActive)
-        }
+        socketRetries.remove(siteId)
+        eventDebounceJobs.remove(siteId)?.cancel()
+        val s = settings.value
+        val site = s.siteById(siteId) ?: return
+        val alerts = s.pendingAlerts.filter { it.siteId == siteId }
+        SettingsRepository.update { it.withoutSite(siteId) }
+        cancelNotifications(alerts)
+        _cameras.update { it - siteId }
+        _events.update { it - siteId }
+        _siteOnline.update { it - siteId }
+        _haState.update { it - siteId }
+        _activeMotion.update { it - siteId }
+        _siteStats.update { it - siteId }
+        _cameraFeatures.update { all -> all.filterKeys { !it.startsWith("$siteId:") } }
+        tidyAlertPictures(0)
+        deleteOnceSaved(alerts.mapNotNull { it.thumbPath } + s.allowedCars.filter { it.siteId == siteId }.map { it.imagePath } + site.clientCertPath)
+        clearPictureCache()
         showToast("Server removed")
     }
 
+    /** The cache doesn't know which server a picture came from, and it fills up again by itself. */
+    @OptIn(ExperimentalCoilApi::class)
+    private fun clearPictureCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val loader = Coil.imageLoader(getApplication())
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
+        }
+    }
+
+    /** The files go last, so nothing that is still in the settings ever points at a missing file. */
+    private fun deleteOnceSaved(paths: List<String>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (SettingsRepository.flushPendingSaves()) paths.forEach(SettingsRepository::deleteOwnFile)
+        }
+    }
+
+    /** Waits, so that Undo still finds the picture. */
+    private fun tidyAlertPictures(afterMs: Long = 10_000L) {
+        tidyJob?.cancel()
+        tidyJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(afterMs)
+            SettingsRepository.tidyAlertPictures()
+        }
+    }
+
+    private fun cancelNotifications(alerts: List<PendingAlert>) {
+        val nm = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        alerts.forEach { nm.cancel(it.id.hashCode()) }
+    }
+
     fun updateSiteConfig(site: SiteConfig) {
-        SettingsRepository.update { s ->
-            s.copy(sites = s.sites.map { if (it.id == site.id) site else it })
+        site.problem()?.let {
+            showToast("Not saved. $it")
+            return
         }
         viewModelScope.launch {
+            val old = settings.value.siteById(site.id) ?: return@launch
+            val certChanged = site.clientCertPath != old.clientCertPath || site.clientCertPassword != old.clientCertPassword
+            if (certChanged && site.clientCertPath.isNotBlank()) {
+                val check = withContext(Dispatchers.IO) { NetworkClients.inspectClientCert(site.clientCertPath, site.clientCertPassword) }
+                if (check.isFailure) {
+                    showToast("Not saved. The client certificate can't be opened with that password.")
+                    return@launch
+                }
+            }
+            SettingsRepository.update { it.withSite(site) }
+            if (site.clientCertPath != old.clientCertPath) deleteOnceSaved(listOf(old.clientCertPath))
+            showToast("Saved ${site.name}")
             refreshSite(site.id)
             pollHaForSite(site.id)
             connectActivitySockets()
         }
-        showToast("Saved ${site.name}")
     }
 
     fun setGridColumns(cols: Int) {
@@ -329,12 +432,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSecurityMode(mode: SecurityMode) {
-        SettingsRepository.update { it.copy(securityMode = mode) }
+        SettingsRepository.update { it.withSecurityMode(mode) }
         showToast(if (mode == SecurityMode.NIGHT) "Night mode on" else "Day mode on")
     }
 
     fun openFullScreen(siteId: String, camera: String, talk: Boolean = false) {
         _fullScreenTarget.value = FullScreenTarget(siteId, camera, talk)
+    }
+
+    /** Asked to talk once, on opening. Coming back from a floating video or the lock must not open the microphone. */
+    fun talkStarted() {
+        _fullScreenTarget.update { it?.copy(talk = false) }
     }
 
     fun closeFullScreen() {
@@ -412,7 +520,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!cfg.hasHaConfigured()) return
         val cur = _haState.value[siteId] ?: HaSecuritySnapshot()
         val next = HomeAssistantApi.fetchSecuritySnapshot(cfg, cur)
-        _haState.update { it + (siteId to next) }
+        // A command may have started or finished in the meantime.
+        _haState.update { it + (siteId to next.copy(busy = it[siteId]?.busy == true, problem = HomeAssistantApi.problemWith(siteId).takeIf { !next.connected })) }
     }
 
     private fun updateHa(siteId: String, change: (HaSecuritySnapshot) -> HaSecuritySnapshot) {
@@ -430,7 +539,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         siteId: String,
         name: String,
         entity: (SiteConfig) -> String,
-        apply: (HaSecuritySnapshot, Boolean) -> HaSecuritySnapshot,
+        apply: (HaSecuritySnapshot, Boolean?) -> HaSecuritySnapshot,
     ) {
         val cfg = SettingsRepository.siteConfig(siteId)
         updateHa(siteId) { it.copy(busy = true) }
@@ -442,10 +551,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val res = HomeAssistantApi.setToggleEntity(cfg, entity(cfg), !now)
-            updateHa(siteId) { apply(it, if (res.isSuccess) !now else now).copy(busy = false) }
-            showToast(if (res.isSuccess) "$name ${if (now) "off" else "on"}" else "$name didn't change: ${res.exceptionOrNull()?.message ?: "failed"}")
+            // Without an answer it may have gone either way.
+            val state = if (res.isSuccess) !now else now.takeIf { res.exceptionOrNull() !is OutcomeUnknown }
+            updateHa(siteId) { apply(it, state).copy(busy = false) }
+            showToast(res.exceptionOrNull()?.let { whyNot(name, it) } ?: "$name ${if (now) "off" else "on"}")
         }
     }
+
+    private fun whyNot(name: String, e: Throwable): String =
+        if (e is OutcomeUnknown) "$name: ${e.message}" else "$name didn't change: ${e.message ?: "failed"}"
 
     /** Always an explicit lock or unlock, never "the opposite of what we think it is". */
     fun setLock(siteId: String, lock: Boolean, secondDoor: Boolean = false) {
@@ -463,7 +577,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (secondDoor) it.copy(busy = false, secondLockLocked = if (res.isSuccess) null else it.secondLockLocked)
                 else it.copy(busy = false, lockLocked = if (res.isSuccess) null else it.lockLocked)
             }
-            showToast(if (res.isSuccess) (if (lock) "Locking $label" else "Unlocking $label") else "$label didn't respond")
+            val word = when (doorWords(entity).first to lock) {
+                "Open" to true -> "Closing"
+                "Open" to false -> "Opening"
+                "Unlock" to true -> "Locking"
+                else -> "Unlocking"
+            }
+            showToast(res.exceptionOrNull()?.let { whyNot(label, it) } ?: "$word $label")
             delay(1500)
             pollHaForSite(siteId)
         }
@@ -474,7 +594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val entity = cfg.cameraLightEntities[cameraId].orEmpty()
         if (entity.isBlank()) return
         toggleHaSwitch(siteId, "${friendlyCameraName(cameraId)} light", { entity }) { s, on ->
-            s.copy(cameraLightsOn = s.cameraLightsOn + (cameraId to on))
+            s.copy(cameraLightsOn = if (on == null) s.cameraLightsOn - cameraId else s.cameraLightsOn + (cameraId to on))
         }
     }
 
@@ -483,7 +603,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val entity = cfg.cameraSirenEntities[cameraId].orEmpty()
         if (entity.isBlank()) return
         toggleHaSwitch(siteId, "${friendlyCameraName(cameraId)} siren", { entity }) { s, on ->
-            s.copy(cameraSirensOn = s.cameraSirensOn + (cameraId to on))
+            s.copy(cameraSirensOn = if (on == null) s.cameraSirensOn - cameraId else s.cameraSirensOn + (cameraId to on))
         }
     }
 
@@ -491,7 +611,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = SettingsRepository.siteConfig(siteId)
         viewModelScope.launch {
             val res = HomeAssistantApi.speakCameraTts(cfg, cfg.ttsScriptEntity, message)
-            showToast(if (res.isSuccess) "Spoke: \"$message\"" else "Camera TTS failed")
+            showToast(if (res.isSuccess) "Spoke: \"$message\"" else "The camera may not have said it. ${res.exceptionOrNull()?.message.orEmpty()}")
         }
     }
 
@@ -500,6 +620,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SettingsRepository.update { s -> s.copy(pendingAlerts = s.pendingAlerts.filterNot { it.id == id }) }
         val nm = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(id.hashCode())
+        tidyAlertPictures()
         if (offerUndo && removed != null) {
             lastDismissedAlert = removed
             showToast("Alert dismissed", actionLabel = "Undo") { undoLastDismiss() }
@@ -518,13 +639,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SettingsRepository.update { s ->
             s.copy(pendingAlerts = if (siteId == null) emptyList() else s.pendingAlerts.filterNot { it.siteId == siteId })
         }
-        val nm = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        toClear.forEach { nm.cancel(it.id.hashCode()) }
+        cancelNotifications(toClear)
+        tidyAlertPictures()
     }
 
     fun markKnownFromAlert(alert: PendingAlert, label: String, plate: String?, notifyNextTime: Boolean, ignoreSpot: Boolean) {
         viewModelScope.launch {
-            val photo = alert.thumbPath?.let(::File)?.takeIf { it.exists() }?.readBytes()
+            val photo = withContext(Dispatchers.IO) { alert.thumbPath?.let(::File)?.takeIf { it.exists() }?.readBytes() }
             saveKnown(alert.siteId, alert.camera, alert.isPerson, alert.boxNorm, photo, label, plate, notifyNextTime, ignoreSpot)
             dismissAlert(alert.id, offerUndo = false)
             if (!alert.eventId.isNullOrBlank()) {
@@ -542,7 +663,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun saveKnown(
+    private suspend fun saveKnown(
         siteId: String,
         camera: String,
         isPerson: Boolean,
@@ -556,8 +677,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleanPlate = plate?.let(::normalizePlate)?.takeIf { it.isNotBlank() && !isPerson }
         val parked = ignoreSpot && !isPerson && boxNorm != null
         val id = "${if (parked) "parked" else "known"}-${System.currentTimeMillis()}"
+        // Without the photo it is still worth saving.
         val savedPath = photo?.let { bytes ->
-            File(SettingsRepository.allowedCarsDir(), "$id.jpg").apply { writeBytes(bytes) }.absolutePath
+            withContext(Dispatchers.IO) {
+                runCatching { File(SettingsRepository.allowedCarsDir(), "$id.jpg").apply { writeBytes(bytes) }.absolutePath }.getOrNull()
+            }
         }.orEmpty()
         val entry = AllowedCar(
             id = id,
@@ -574,7 +698,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         SettingsRepository.update { s ->
             val plates = if (cleanPlate == null) s.allowedPlates
-            else s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate } + AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime)
+            else s.allowedPlates.filterNot { normalizePlate(it.plate) == cleanPlate && it.siteId == siteId } +
+                AllowedPlate(cleanPlate, label, notifyOnMatch = notifyNextTime, siteId = siteId)
             s.copy(allowedPlates = plates, allowedCars = s.allowedCars + entry)
         }
         showToast("Saved $label")
@@ -627,6 +752,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         SettingsRepository.update { it.copy(biometricLockEnabled = enabled) }
+        if (enabled) AlertMonitorService.cancelShownAlerts(getApplication())
+        FrigViewWidgetProvider.refresh(getApplication())
         showToast(if (enabled) "App lock on" else "App lock off")
     }
 
@@ -674,12 +801,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importConfigJson(raw: String) {
-        val res = SettingsRepository.importConfigJson(raw)
-        if (res.isSuccess) {
-            showToast("Settings imported")
-            refreshAllSites()
-        } else {
-            showToast("That isn't a FrigView config")
+        viewModelScope.launch {
+            val before = settings.value
+            SettingsRepository.importConfigJson(raw)
+                .onSuccess {
+                    val now = settings.value
+                    cancelNotifications(before.pendingAlerts - now.pendingAlerts.toSet())
+                    if (now.notifPrefs.enabled != before.notifPrefs.enabled) AlertMonitorService.syncRunning(getApplication(), now.notifPrefs.enabled)
+                    tidyAlertPictures(0)
+                    showToast("Settings imported")
+                    refreshAllSites()
+                    connectActivitySockets()
+                }
+                .onFailure { showToast(it.message ?: "That isn't a FrigView config") }
+        }
+    }
+
+    /** Everything needed to set FrigView up again, except photos and client certificates. */
+    fun makeBackup(password: String) {
+        viewModelScope.launch {
+            backup = withContext(Dispatchers.Default) {
+                Backup.lock(SettingsRepository.exportConfigJson(compact = true, includeSecrets = true, includeKnown = true), password)
+            }
+            _backupToSave.value = "FrigView-backup-${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.json"
+        }
+    }
+
+    fun backupAskedWhere() {
+        _backupToSave.value = null
+    }
+
+    fun backupFailed(why: String) {
+        backup = null
+        _notice.value = NoticeMessage("The backup wasn't saved. $why", bad = true)
+    }
+
+    /** [uri] is null when the user went back without choosing a place. */
+    fun writeBackup(uri: Uri?) {
+        val text = backup
+        backup = null
+        if (uri == null) return
+        viewModelScope.launch {
+            val resolver = getApplication<Application>().contentResolver
+            val ok = withContext(Dispatchers.IO) {
+                val written = text != null && runCatching {
+                    resolver.openOutputStream(uri, "wt")!!.use { it.write(text.encodeToByteArray()) }
+                    // A full disk or a lost cloud drive doesn't always fail while writing.
+                    resolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() } == text
+                }.getOrDefault(false)
+                // Half a backup is worse than none.
+                if (!written) runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+                written
+            }
+            if (ok) _notice.value = NoticeMessage("Backup saved. Keep the password safe: nobody can open the backup without it.", bad = false)
+            else backupFailed("Try again, or choose another place.")
         }
     }
 
@@ -700,31 +875,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** The photo is only for the list. The plate is what gets matched. */
     fun importCarPhoto(uri: Uri, label: String, plate: String) {
-        val added = SettingsRepository.importCarPhoto(uri, label, plate, settings.value.activeSite().id)
-        showToast(if (added != null) "Added ${added.label}" else "That picture couldn't be opened")
+        viewModelScope.launch {
+            val added = SettingsRepository.importCarPhoto(uri, label, plate, settings.value.activeSite().id)
+            showToast(if (added != null) "Added ${added.label}" else "That picture couldn't be opened")
+        }
     }
 
-    fun addAllowedPlate(plate: String, label: String) {
+    /** [siteId] null means at every server. */
+    fun addAllowedPlate(plate: String, label: String, siteId: String?) {
         val norm = normalizePlate(plate)
         if (norm.isEmpty()) return
         SettingsRepository.update { s ->
-            if (s.allowedPlates.any { normalizePlate(it.plate) == norm }) s
-            else s.copy(allowedPlates = s.allowedPlates + AllowedPlate(norm, label.trim()))
+            if (s.allowedPlates.any { normalizePlate(it.plate) == norm && it.siteId == siteId }) s
+            else s.copy(allowedPlates = s.allowedPlates + AllowedPlate(norm, label.trim(), siteId = siteId))
         }
         showToast("Added plate $norm")
     }
 
-    fun removeAllowedPlate(plate: String) {
-        SettingsRepository.update { s -> s.copy(allowedPlates = s.allowedPlates.filterNot { it.plate == plate }) }
+    fun removeAllowedPlate(plate: AllowedPlate) {
+        SettingsRepository.update { s -> s.copy(allowedPlates = s.allowedPlates - plate) }
     }
 
     fun removeAllowedCar(id: String) {
+        val photo = settings.value.allowedCars.firstOrNull { it.id == id }?.imagePath.orEmpty()
         SettingsRepository.update { s -> s.copy(allowedCars = s.allowedCars.filterNot { it.id == id }) }
+        deleteOnceSaved(listOf(photo))
     }
 
     fun updateNotifPrefs(transform: (NotificationPrefs) -> NotificationPrefs) {
         val was = settings.value.notifPrefs.enabled
-        SettingsRepository.update { it.copy(notifPrefs = transform(it.notifPrefs)) }
+        SettingsRepository.update { it.withNotifPrefs(transform(it.notifPrefs)) }
         val now = settings.value.notifPrefs.enabled
         if (now != was) AlertMonitorService.syncRunning(getApplication(), now)
     }

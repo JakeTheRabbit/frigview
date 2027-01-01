@@ -35,6 +35,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 // shadcn/ui neutral, dark
 val BgDark = Color(0xFF0A0A0A)          // background
@@ -114,6 +117,16 @@ fun FrigViewTheme(content: @Composable () -> Unit) {
 }
 
 enum class ShVariant { Primary, Outline, Ghost, Destructive }
+
+/** The bars at the edges of the screen, and the camera hole, which is at the side when the phone is. */
+@Composable
+fun screenEdges(): WindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+
+/** Waits, and goes on waiting for as long as the app isn't on screen. */
+suspend fun Lifecycle.delayInFront(ms: Long) {
+    delay(ms)
+    currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
+}
 
 @Composable
 fun ShButton(
@@ -236,7 +249,7 @@ fun UniFiFilterPill(text: String, selected: Boolean, badgeRed: Boolean = false, 
             .background(if (selected) AccentCyan else Color(0x0AFFFFFF))
             .border(1.dp, if (selected) AccentCyan else Color(0x26FFFFFF), RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, role = Role.Button) { onClick() }
-            .heightIn(min = 36.dp)
+            .heightIn(min = 40.dp)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -261,7 +274,7 @@ fun ShTabs(options: List<String>, selected: Int, modifier: Modifier = Modifier, 
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (on) ShadcnAccent else Color.Transparent)
                     .clickable(role = Role.Tab) { onSelect(i) }
-                    .heightIn(min = 34.dp)
+                    .heightIn(min = 40.dp)
                     .padding(horizontal = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {

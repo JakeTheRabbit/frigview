@@ -47,6 +47,27 @@ class FrigViewApp : Application() {
             vibrationPattern = longArrayOf(0, 140, 100, 140)
         }
 
+        val soundOnly = NotificationChannel(
+            AlertMonitorService.CHANNEL_ALERTS_SOUND,
+            "Alerts with sound only",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Security alerts that ring but don't vibrate"
+            setSound(gentleUri, audioAttr)
+            enableVibration(false)
+        }
+
+        val vibrateOnly = NotificationChannel(
+            AlertMonitorService.CHANNEL_ALERTS_VIBRATE,
+            "Alerts with vibration only",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Security alerts that vibrate but don't ring"
+            setSound(null, null)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 140, 100, 140)
+        }
+
         val silent = NotificationChannel(
             AlertMonitorService.CHANNEL_ALERTS_SILENT,
             "Silent Security Alerts",
@@ -59,6 +80,8 @@ class FrigViewApp : Application() {
 
         nm.createNotificationChannel(monitor)
         nm.createNotificationChannel(gentle)
+        nm.createNotificationChannel(soundOnly)
+        nm.createNotificationChannel(vibrateOnly)
         nm.createNotificationChannel(silent)
     }
 }

@@ -22,6 +22,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.request.CachePolicy
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Lifecycle
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -38,7 +44,9 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -66,12 +74,8 @@ class FrigateMseDataSource(private val site: SiteConfig, private val wsUrl: Stri
         currentOffset = 0
         transferInitializing(dataSpec)
 
-        val rb = Request.Builder().url(wsUrl)
-        val cookieHeader = NetworkClients.cookieHeaderFor(wsUrl)
-        if (cookieHeader.isNotBlank()) rb.header("Cookie", cookieHeader)
-        NetworkClients.frigateTokenFor(wsUrl)?.let { rb.header("Authorization", "Bearer $it") }
-
-        ws = NetworkClients.clientFor(site, streaming = true).newWebSocket(rb.build(), object : WebSocketListener() {
+        val request = runCatching { Request.Builder().url(wsUrl).build() }.getOrElse { throw IOException("No usable address") }
+        ws = NetworkClients.clientFor(site, streaming = true).newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send("""{"type":"mse","value":"video/mp4; codecs=\"avc1.640029,hvc1.1.6.L153.B0\""}""")
             }
@@ -84,7 +88,8 @@ class FrigateMseDataSource(private val site: SiteConfig, private val wsUrl: Stri
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w("FrigViewMse", "WS failure ($wsUrl) code=${response?.code}: ${t.message}")
+                // No address and no message text: both can name the server or hold a login.
+                Log.w("FrigViewMse", "Live stream failed: ${t.javaClass.simpleName}, code=${response?.code}")
                 closed.set(true)
                 queue.offer(ByteArray(0))
             }
@@ -152,7 +157,7 @@ fun LiveCameraPlayer(
     var retryNonce by remember(site.id, streamName, reconnectEpoch) { mutableIntStateOf(0) }
 
     // Often one that is already playing, see LivePlayers.
-    val live = remember(site.id, site.baseUrl, site.externalUrl, site.rtspBaseUrl, site.clientCertPath, site.customHeaders, streamName, reconnectEpoch, retryNonce) {
+    val live = remember(LivePlayers.keyOf(site, streamName, reconnectEpoch), retryNonce) {
         LivePlayers.take(context, site, streamName, reconnectEpoch, mute)
     }
     val exoPlayer = live.player
@@ -172,6 +177,29 @@ fun LiveCameraPlayer(
     LaunchedEffect(live) {
         while (!live.stuck) delay(2000)
         pendingRetry = true
+    }
+
+    var slow by remember(live) { mutableStateOf(false) }
+    LaunchedEffect(live) {
+        delay(2000)
+        slow = true
+    }
+
+    // Compose stands still while the app is out of sight, so stopping can't be left to an effect.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, live) {
+        var stopped = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                stopped = true
+                live.player.stop()
+            } else if (event == Lifecycle.Event.ON_START && stopped) {
+                stopped = false
+                retryNonce++
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(exoPlayer) {
@@ -206,8 +234,11 @@ fun LiveCameraPlayer(
         if (!hasFirstFrame) {
             if (!snapshotCameraId.isNullOrBlank()) {
                 AsyncImage(
-                    model = remember(site.id, snapshotCameraId, reconnectEpoch) {
-                        FrigateApi.latestSnapshotUrl(site, snapshotCameraId) + "?h=360&t=${reconnectEpoch}"
+                    model = remember(site.id, snapshotCameraId, live) {
+                        ImageRequest.Builder(context)
+                            .data(FrigateApi.latestSnapshotUrl(site, snapshotCameraId, height = 360, stamp = System.currentTimeMillis()))
+                            .diskCachePolicy(CachePolicy.DISABLED)
+                            .build()
                     },
                     contentDescription = null,
                     contentScale = if (fillCrop) ContentScale.Crop else ContentScale.Fit,
@@ -220,6 +251,7 @@ fun LiveCameraPlayer(
                     color = AccentCyan,
                 )
             }
+            if (slow) PictureTag("Not live yet", Modifier.align(Alignment.Center))
         }
     }
 }
@@ -238,31 +270,51 @@ fun EcoCameraPreview(
     refreshMs: Long = 3500L,
 ) {
     val context = LocalContext.current
-    var tick by remember(site.id, cameraId, reconnectEpoch) { mutableLongStateOf(System.currentTimeMillis() / refreshMs) }
+    var tick by remember(site.id, cameraId, reconnectEpoch) { mutableLongStateOf(System.currentTimeMillis()) }
+    var last by remember(site.id, cameraId) { mutableStateOf<Painter?>(null) }
+    var failed by remember(site.id, cameraId) { mutableStateOf(false) }
+    val finished = remember(site.id, cameraId, reconnectEpoch) { Channel<Unit>(Channel.CONFLATED) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(site.id, cameraId, reconnectEpoch, refreshMs) {
-        while (true) {
-            delay(refreshMs)
-            tick = System.currentTimeMillis() / refreshMs
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                finished.tryReceive()
+                tick = System.currentTimeMillis()
+                // Asking again before the answer is there would throw it away, and a slow connection never show anything.
+                if (withTimeoutOrNull(10_000L) { finished.receive() } == null) {
+                    failed = true
+                    finished.receive()
+                }
+                delay(refreshMs)
+            }
         }
     }
     val url = remember(site.id, cameraId, tick) {
-        "${FrigateApi.latestSnapshotUrl(site, cameraId)}?h=360&ts=$tick"
+        FrigateApi.latestSnapshotUrl(site, cameraId, height = 360, stamp = tick)
     }
     val req = remember(url) {
         ImageRequest.Builder(context)
             .data(url)
             .crossfade(false)
+            // One place in memory per camera, there to start from. Never used instead of asking for a new picture.
             .placeholderMemoryCacheKey("eco:${site.id}:$cameraId")
             .memoryCacheKey("eco:${site.id}:$cameraId")
+            .memoryCachePolicy(CachePolicy.WRITE_ONLY)
+            .diskCachePolicy(CachePolicy.DISABLED)
             .build()
     }
     Box(modifier = modifier.background(CardDark)) {
         AsyncImage(
             model = req,
             contentDescription = cameraId,
+            placeholder = last,
+            error = last,
+            onSuccess = { last = it.painter; failed = false; finished.trySend(Unit) },
+            onError = { failed = true; finished.trySend(Unit) },
             contentScale = if (fillCrop) ContentScale.Crop else ContentScale.Fit,
             modifier = Modifier.fillMaxSize(),
         )
+        if (failed) PictureTag("Not updating", Modifier.align(Alignment.Center))
     }
 }
 
@@ -327,6 +379,8 @@ fun buildVodPlayerHandle(
     windowEndSec: Long,
     seekOffsetMs: Long,
     muteAudio: Boolean = true,
+    playing: Boolean = true,
+    speed: Float = 1f,
 ): VodPlayerHandle {
     val vodUrl = FrigateApi.vodHlsUrl(site, camera, windowStartSec, windowEndSec)
     val httpFactory = OkHttpDataSource.Factory(NetworkClients.clientFor(site, streaming = false))
@@ -349,11 +403,12 @@ fun buildVodPlayerHandle(
         .setLoadControl(loadControl)
         .build()
         .apply {
-            setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            setSeekParameters(SeekParameters.EXACT)
             volume = if (muteAudio) 0f else 1f
             setMediaSource(hlsSource)
             if (seekOffsetMs > 0) seekTo(seekOffsetMs)
-            playWhenReady = true
+            playWhenReady = playing
+            setPlaybackSpeed(speed)
             prepare()
         }
     return VodPlayerHandle(player, trackSelector)
@@ -368,4 +423,7 @@ fun buildVodPlayer(
     windowEndSec: Long,
     seekOffsetMs: Long,
     muteAudio: Boolean = true,
-): ExoPlayer = buildVodPlayerHandle(context, site, camera, windowStartSec, windowEndSec, seekOffsetMs, muteAudio).player
+    playing: Boolean = true,
+    speed: Float = 1f,
+): ExoPlayer =
+    buildVodPlayerHandle(context, site, camera, windowStartSec, windowEndSec, seekOffsetMs, muteAudio, playing, speed).player
